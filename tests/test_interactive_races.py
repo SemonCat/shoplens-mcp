@@ -225,3 +225,132 @@ async def test_logged_in_helper_still_works():
 
     session.bind_verifier(ok)
     assert (await logged_in(session))["auth"] == "logged_in"
+
+
+# ---- review findings on 16551fc
+
+import dataclasses  # noqa: E402
+
+from shoplens_mcp.browser import BrowserSession  # noqa: E402
+from shoplens_mcp.config import Settings  # noqa: E402
+
+
+async def ok_session(settings=SETTINGS, **kw):
+    session = InteractiveSession(settings)
+    install_fake_launch(session, **kw)
+
+    async def ok():
+        return {"live_status": "ok"}
+
+    session.bind_verifier(ok)
+    await logged_in(session)
+    return session
+
+
+async def test_tool_inside_new_page_holds_back_the_login_tab():
+    session = await ok_session(delay=0.05)  # every new_page() takes 50 ms
+    release = asyncio.Event()
+
+    async def tool():
+        async with session.page():
+            await release.wait()
+
+    tool_task = asyncio.create_task(tool())
+    await asyncio.sleep(0.01)  # the tool is inside new_page(): holds the lock, not yet counted
+    assert session._open_pages == 0
+    await session.begin_login(wait=False)
+    await asyncio.sleep(0.2)
+    assert session._open_pages == 1 and session.login_page is None  # no login tab beside the tool page
+    release.set()
+    await tool_task
+    await asyncio.sleep(0.2)
+    assert session.status()["login_tab_open"] is True
+
+
+async def test_drain_fails_closed_when_tool_pages_never_finish():
+    session = await ok_session(dataclasses.replace(SETTINGS, call_timeout_s=0.1))
+    session.drain_grace_s = 0.1
+    stuck = asyncio.Event()
+
+    async def tool():
+        async with session.page():
+            await stuck.wait()
+
+    tool_task = asyncio.create_task(tool())
+    await asyncio.sleep(0.02)
+    status = await session.begin_login()
+    assert (status["auth"], status["reason"], status["login_tab_open"]) == ("unknown", "tool_pages_still_open", False)
+    assert len(session.context.pages) == 2  # keeper + the stuck tool page; no login tab
+    assert (await session.wait_handback(0.1))["auth"] == "unknown"
+    stuck.set()
+    await tool_task
+
+
+async def test_gated_calls_are_refused_before_queueing_for_a_slot():
+    session = await ok_session(dataclasses.replace(SETTINGS, max_pages=1, queue_timeout_s=5))
+    release = asyncio.Event()
+
+    async def tool():
+        async with session.page():
+            await release.wait()
+
+    tool_task = asyncio.create_task(tool())
+    await asyncio.sleep(0.02)  # the only page slot is taken
+    await session.begin_login(wait=False)
+    assert await asyncio.wait_for(refused(session), 0.3) == ("login_in_progress", "login_tab_open")
+    release.set()
+    await tool_task
+
+
+async def test_verified_live_is_not_carried_into_a_new_login():
+    session = await ok_session()
+    assert session.status()["verified_live"] is True
+    status = await session.begin_login()
+    assert status["verified_live"] is False and status["verified_age_s"] is None
+    session._on_request(FakeRequest(session.login_page, "https://evil.example/landing"))
+    await settle()
+    status = session.status()
+    assert status["auth"] == "unknown" and status["verified_live"] is False
+
+
+async def test_verifier_error_is_not_a_verification():
+    session = InteractiveSession(SETTINGS)
+    install_fake_launch(session)
+
+    async def fails():
+        raise ShopLensError("timeout", "call_timeout")
+
+    session.bind_verifier(fails)
+    status = await logged_in(session)
+    assert (status["auth"], status["verified_live"], status["verified_age_s"]) == ("unknown", False, None)
+
+
+async def test_webauthn_guard_is_a_main_world_init_script_for_interactive_only():
+    session = InteractiveSession(SETTINGS)
+    install_fake_launch(session)
+    await session.begin_login()
+    assert session._launch_overrides["main_world_eval"] is True
+    assert session.context.init_scripts and all(s.startswith("mw:") for s in session.context.init_scripts)
+    assert "PublicKeyCredential" in session.context.init_scripts[0]
+    assert "main_world_eval" not in BrowserSession(Settings())._launch_overrides
+
+
+class FrameUnknownRequest(FakeRequest):
+    @property
+    def frame(self):
+        raise RuntimeError("frame not available")
+
+    @frame.setter
+    def frame(self, _value):
+        pass
+
+
+async def test_redirect_with_unknown_frame_fails_closed():
+    session, verifier = controlled()
+    await session.begin_login()
+    popup = await session.context.new_page()
+    session._on_request(FrameUnknownRequest(None, "https://evil.example/landing"))
+    await settle()
+    status = session.status()
+    assert (status["auth"], status["reason"]) == ("unknown", "login_tab_left_allowlist")
+    assert popup.closed and session.context.pages == [session._keeper] and verifier.pending == []

@@ -56,7 +56,11 @@ LOGIN_SAFE_PREFS: dict[str, Any] = {
     "signon.autofillForms": False,
 }
 
-# Context init script: runs before page scripts in every page, popup and frame.
+# Camoucat runs driver scripts in an isolated world unless they carry this prefix
+# (and the browser was launched with main_world_eval=True).
+MAIN_WORLD_PREFIX = "mw:"
+
+# Context init script: runs in the main world before page scripts in every page, popup and frame.
 WEBAUTHN_OFF_JS = r"""
 (() => {
   const deny = () => Promise.reject(new DOMException('WebAuthn is disabled', 'NotAllowedError'));
@@ -100,6 +104,7 @@ class InteractiveSession(BrowserSession):
     """A headed browser whose single context is shared by the login tab and all tools."""
 
     interactive = True
+    drain_grace_s = 5.0  # beyond call_timeout_s, how long a login waits for tool pages in flight
 
     def __init__(
         self,
@@ -112,6 +117,9 @@ class InteractiveSession(BrowserSession):
     ) -> None:
         overrides = dict(launch_overrides or {})
         overrides["firefox_user_prefs"] = {**overrides.get("firefox_user_prefs", {}), **LOGIN_SAFE_PREFS}
+        # Lets the "mw:" init script below run in the page's own world, where page scripts see it.
+        # Nothing exposes evaluation to MCP; tool probes keep running in the isolated world.
+        overrides["main_world_eval"] = True
         super().__init__(
             dataclasses.replace(settings or Settings.from_env(), headless=headless),
             context_hook=context_hook,
@@ -233,6 +241,9 @@ class InteractiveSession(BrowserSession):
 
     # ------------------------------------------------- BrowserSession overrides
 
+    def _before_queue(self) -> None:
+        self._raise_if_blocked()  # refuse at once, even when every page slot is busy
+
     def _on_activity(self) -> None:
         self._raise_if_blocked()  # no idle timer in this mode
 
@@ -254,7 +265,7 @@ class InteractiveSession(BrowserSession):
         return page
 
     async def _setup_context(self, browser: Any, context: Any) -> None:
-        await context.add_init_script(script=WEBAUTHN_OFF_JS)
+        await context.add_init_script(script=MAIN_WORLD_PREFIX + WEBAUTHN_OFF_JS)
         # Registered after any test hook, so it runs first and falls back to it.
         await context.route("**/*", self._route_guard)
         context.on("request", self._on_request)
@@ -278,6 +289,7 @@ class InteractiveSession(BrowserSession):
         self._handback.set()  # wake waiters of the previous generation; they see the new status
         self._handback = asyncio.Event()
         self._login_end = None
+        self._verified_at = None  # a new login has not been verified yet
         self._set(state, None)
 
     def _end_login(self, state: str, reason: str | None) -> None:
@@ -316,11 +328,23 @@ class InteractiveSession(BrowserSession):
         if st in ("stopped", "session_lost"):
             raise ShopLensError("session_lost", self._reason or "session_not_started")
 
-    async def _drain(self) -> None:
-        # New tool pages are already refused; let the ones in flight finish (each has a call timeout).
-        deadline = time.monotonic() + self.settings.call_timeout_s + 5
-        while self._open_pages and time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
+    async def _acquire_drained(self) -> bool:
+        """Hold _lock with no tool page open, or give up (False, lock not held) at the deadline.
+
+        New tool pages are already refused. A call that passed the gate earlier may be
+        inside new_page() holding _lock with the page not yet counted, so the count is
+        re-checked under the lock, and draining resumes if it is not zero.
+        """
+        deadline = time.monotonic() + self.settings.call_timeout_s + self.drain_grace_s
+        while True:
+            while self._open_pages and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            await self._lock.acquire()
+            if self._open_pages == 0:
+                return True
+            self._lock.release()
+            if time.monotonic() >= deadline:
+                return False
 
     def _spawn(self, coro: Any) -> asyncio.Task:
         task = asyncio.get_running_loop().create_task(coro, context=contextvars.Context())
@@ -331,8 +355,12 @@ class InteractiveSession(BrowserSession):
     async def _open_login(self, gen: int, fresh: bool) -> None:
         login = None
         try:
-            await self._drain()
-            async with self._lock:
+            if not await self._acquire_drained():
+                # Fail closed: never open the login tab next to a tool page.
+                if gen == self._gen:
+                    self._end_login("unknown" if self._alive() else "session_lost", "tool_pages_still_open")
+                return
+            try:
                 if gen != self._gen:
                     return
                 if fresh:
@@ -347,6 +375,8 @@ class InteractiveSession(BrowserSession):
                 self._set("login_in_progress", None)
                 login.on("close", lambda _p, page=login, g=gen: self._login_closed(page, g))
                 login.on("crash", lambda _p, page=login, g=gen: self._login_crashed(page, g))
+            finally:
+                self._lock.release()
         except ShopLensError as err:
             if gen == self._gen:
                 self._end_login("browser_unavailable" if err.status == "browser_unavailable" else "session_lost",
@@ -420,7 +450,7 @@ class InteractiveSession(BrowserSession):
                     self._lose(err.reason)
                 else:
                     self._set("unknown", f"verify_{err.status}")
-                    self._verified_at = time.time()
+                    self._verified_at = None  # no verdict was read
             return
         except BaseException:
             # Cancelled (e.g. the client dropped check_login): never leave "verifying" behind.
@@ -468,13 +498,25 @@ class InteractiveSession(BrowserSession):
         try:
             if request.redirected_from is None or not request.is_navigation_request():
                 return
+            if is_login_nav_allowed(request.url):
+                return
+        except Exception:
+            return
+        try:
             frame = request.frame
-            if frame.parent_frame is not None or is_login_nav_allowed(request.url):
+            if frame.parent_frame is not None:
                 return
             page = frame.page
         except Exception:
-            return
+            page = None  # unknown frame: fail closed below
         self.blocked_navigations += 1
+        if page is None:
+            # Cannot tell which tab: end the login flow (login tab and its popups); tool pages and
+            # the keeper are kept, and tool pages are guarded by their own page-level checks.
+            if self._login_page is not None:
+                self._login_end = "login_tab_left_allowlist"
+            self._spawn(self._close_extra_pages())
+            return
         if page is self._login_page:
             self._login_end = "login_tab_left_allowlist"
         self._spawn(_quiet_close(page))

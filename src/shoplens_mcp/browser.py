@@ -141,8 +141,12 @@ class BrowserSession:
             with contextlib.suppress(Exception):
                 await asyncio.shield(asyncio.wait_for(manager.__aexit__(None, None, None), 15))
 
+    def _before_queue(self) -> None:
+        """Runs before a caller waits for a page slot (subclass hook; may refuse at once)."""
+
     @contextlib.asynccontextmanager
     async def page(self) -> AsyncIterator[Any]:
+        self._before_queue()
         try:
             await asyncio.wait_for(self._sem.acquire(), self.settings.queue_timeout_s)
         except TimeoutError:
