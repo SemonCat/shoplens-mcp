@@ -49,6 +49,7 @@ class BrowserSession:
         self._context: Any = None
         self._active = 0
         self._open_pages = 0  # tool pages created and not yet closed
+        self._cleanups: set[asyncio.Task] = set()  # page cleanups still running for cancelled callers
         self._idle_task: asyncio.Task | None = None
 
     @property
@@ -158,12 +159,23 @@ class BrowserSession:
             page = await self._open_page()
             yield page
         finally:
+            # Cleanup runs in its own task: a cancelled caller (asyncio, or an AnyIO scope that
+            # re-delivers cancellation at every await) re-raises its cancellation at once, while
+            # the page still closes and the slot is still released, in that order.
+            cleanup = asyncio.get_running_loop().create_task(self._release_page(page))
+            self._cleanups.add(cleanup)
+            cleanup.add_done_callback(self._cleanups.discard)
+            await asyncio.shield(cleanup)
+
+    async def _release_page(self, page: Any) -> None:
+        try:
             if page is not None:
                 try:
                     with contextlib.suppress(Exception):
-                        await asyncio.wait_for(page.close(), 5)
+                        await asyncio.wait_for(page.close(), 5)  # bounded
                 finally:
                     self._open_pages -= 1  # only once closed, so a waiting login never overlaps it
+        finally:
             self._active -= 1
             self._sem.release()
             if self._active == 0:
