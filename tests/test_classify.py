@@ -105,3 +105,8 @@ def test_blocked_categories_priority():
     assert status_of(classify_blocked, ["login", "challenge"]) == ("challenge", "redirect_challenge")
     assert status_of(classify_blocked, ["offsite"]) == ("unknown", "redirect_offsite_blocked")
     classify_blocked([])
+
+
+def test_blocking_login_modal_refuses_detail_even_with_title():
+    assert status_of(classify_detail, detail_probe(login_overlay=True, login_blocking=True), REF) == (
+        "login_required", "login_modal_blocks_product")

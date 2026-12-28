@@ -8,7 +8,7 @@ import json
 import os
 import sys
 
-from .config import Settings, save_state, state_path, state_permissions_loose
+from .config import Settings, load_state, save_state, state_path, state_permissions_loose
 from .errors import ShopLensError
 
 LOGIN_URL = "https://login.taobao.com/"
@@ -22,7 +22,16 @@ async def _login() -> int:
         print("login 需要互動式終端機。", file=sys.stderr)
         return 2
     settings = Settings.from_env()
-    session = BrowserSession(Settings(**{**settings.__dict__, "headless": False, "max_pages": 1}), state_file=path)
+    try:
+        load_state(path)
+        use_state = True
+    except ShopLensError:
+        # An unreadable, oversized or non-regular state file must not block the fix it asks for.
+        print("現有狀態檔無法使用，將以空白狀態登入並覆寫。", file=sys.stderr)
+        use_state = False
+    session = BrowserSession(
+        Settings(**{**settings.__dict__, "headless": False, "max_pages": 1}), state_file=path, use_state=use_state
+    )
     print("將開啟一個獨立瀏覽器視窗。請自行完成淘寶登入（含任何驗證）；本工具不會代為處理驗證。")
     try:
         async with session.page() as page:

@@ -13,7 +13,7 @@ import pages
 from shoplens_mcp.browser import BrowserSession
 from shoplens_mcp.config import Settings
 from shoplens_mcp.errors import ShopLensError
-from shoplens_mcp.taobao import TaobaoProvider
+from shoplens_mcp.taobao import PROBE_JS, TaobaoProvider
 from test_browser_dom import DEAD_PROXY, EXE, PNG
 
 pytestmark = [
@@ -29,8 +29,14 @@ SEARCHES = {
     "登录加滑块": pages.baxia_login_with_slider_search,
     "只有加载中": pages.login_loading_only_search,
     "隐藏登录框": pages.hidden_login_frame_no_cards_search,
+    "登录框含验证字样": pages.baxia_login_captcha_query_search,
 }
-DETAILS = {"600000000301": pages.baxia_login_detail}
+DETAILS = {
+    "600000000301": pages.baxia_login_detail,
+    "600000000302": lambda: pages.baxia_login_over_product("600000000302"),
+    "600000000303": lambda: pages.review_mentions_delisted("600000000303"),
+    "600000000304": lambda: pages.account_text_inside_crop("600000000304"),
+}
 SERVED = {"s.taobao.com", "item.taobao.com", "detail.tmall.com", "img.alicdn.com"}
 ROUTED: list[tuple[str, str]] = []  # (host, outcome)
 RESPONDED: set[str] = set()
@@ -116,3 +122,41 @@ async def test_no_real_domain_contacted(provider):
     assert ("login.taobao.com", "aborted") in ROUTED
     assert all(outcome == "aborted" for host, outcome in ROUTED if host not in SERVED)
     assert RESPONDED <= SERVED
+
+
+async def test_login_frame_with_captcha_in_query_is_login(provider):
+    assert await status(provider.search("登录框含验证字样", 5)) == ("login_required", "login_prompt")
+
+
+async def test_blocking_login_modal_over_product_refuses_detail(provider):
+    assert await status(provider.detail("600000000302")) == ("login_required", "login_modal_blocks_product")
+    assert (await status(provider.screenshot("600000000302")))[0] == "login_required"
+
+
+async def test_delisting_phrase_in_review_or_description_is_not_unavailable(provider):
+    out = await provider.detail("600000000303")
+    assert out["status"] == "ok" and out["verified"] is True
+
+
+async def test_screenshot_hides_unlabelled_account_text_inside_crop(provider):
+    async with provider.session.page() as page:
+        await page.goto("https://item.taobao.com/item.htm?id=600000000304", wait_until="domcontentloaded")
+        probe = await page.evaluate(PROBE_JS, "shot")
+        assert probe["rect"]["has_image"] is True
+        leaks = await page.evaluate("""() => {
+          const out = [];
+          const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+            if (!/synthetic_(account|buyer)/.test(n.nodeValue)) continue;
+            let hidden = false;
+            for (let e = n.parentElement; e; e = e.parentElement) {
+              const cs = getComputedStyle(e);
+              if (cs.opacity === '0' || cs.display === 'none') hidden = true;
+            }
+            if (!hidden) out.push(n.nodeValue.trim());
+          }
+          return out;
+        }""")
+        assert leaks == []
+    out = await provider.screenshot("600000000304")
+    assert out[1]["verified"] is True

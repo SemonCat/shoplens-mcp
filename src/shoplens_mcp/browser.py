@@ -33,12 +33,15 @@ class BrowserSession:
         context_hook: ContextHook | None = None,
         executable: str | None = None,
         launch_overrides: dict[str, Any] | None = None,
+        use_state: bool = True,
     ) -> None:
         self.settings = settings or Settings.from_env()
         self.state_file = state_file
         self._context_hook = context_hook
         self._executable = executable
         self._launch_overrides = dict(launch_overrides or {})
+        self._use_state = use_state
+        self._launched_sig: tuple[int, int] | None = None
         self._lock = asyncio.Lock()
         self._sem = asyncio.Semaphore(self.settings.max_pages)
         self._manager: Any = None
@@ -56,7 +59,7 @@ class BrowserSession:
         from camoucat.async_api import AsyncCamoucat
 
         exe = self._executable or resolve_browser_executable()
-        state = load_state(self.state_file or state_path())
+        state = load_state(self.state_file or state_path()) if self._use_state else None
         manager = AsyncCamoucat(
             headless=self.settings.headless,
             executable_path=exe,
@@ -86,18 +89,32 @@ class BrowserSession:
         self._manager, self._browser, self._context = manager, browser, context
         return context
 
+    def _state_sig(self) -> tuple[int, int] | None:
+        if not self._use_state:
+            return None
+        try:
+            st = (self.state_file or state_path()).stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
     async def _ensure_context(self) -> Any:
         async with self._lock:
+            sig = self._state_sig()
             if self._context is not None and self._browser is not None and self._browser.is_connected():
-                return self._context
+                # A new login (state file changed) takes effect once no other page is open.
+                if sig == self._launched_sig or self._context.pages:
+                    return self._context
             await self._teardown_locked()
-            return await self._launch()
+            context = await self._launch()
+            self._launched_sig = sig
+            return context
 
     async def _teardown_locked(self) -> None:
         manager, self._manager, self._browser, self._context = self._manager, None, None, None
         if manager is not None:
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(manager.__aexit__(None, None, None), 15)
+                await asyncio.shield(asyncio.wait_for(manager.__aexit__(None, None, None), 15))
 
     @contextlib.asynccontextmanager
     async def page(self) -> AsyncIterator[Any]:
@@ -125,6 +142,9 @@ class BrowserSession:
 
     async def _idle_close(self) -> None:
         await asyncio.sleep(self.settings.idle_close_s)
+        # Detach first: from here on nothing cancels this task, so a teardown is never abandoned.
+        if self._idle_task is asyncio.current_task():
+            self._idle_task = None
         async with self._lock:
             if self._active == 0:
                 await self._teardown_locked()

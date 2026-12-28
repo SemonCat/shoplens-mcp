@@ -114,7 +114,7 @@ async def get_product_detail(
 async def take_screenshot(
     item: Annotated[str, Field(description="商品 ID，或允許清單內的淘寶/天貓商品網址")],
 ) -> CallToolResult:
-    """只擷取已驗證商品頁的主商品區塊（JPEG）。不會擷取整頁、帳號資訊或 QR code。"""
+    """只擷取已驗證商品頁的主商品區塊（JPEG）：僅保留標題、價格、主圖元素，其餘元素擷取前隱藏，擷取後再檢查一次。不擷取整頁；遇登入彈窗或驗證即拒絕。"""
     result = await _call(provider().screenshot, item)
     if isinstance(result, ShopLensError):
         return _err(result)

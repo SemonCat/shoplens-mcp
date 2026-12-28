@@ -253,3 +253,42 @@ def hidden_login_frame_no_cards_search() -> str:
         + f"<iframe class='login-frame' src='{LOGIN_FRAME}' style='position:absolute;top:-2000px;width:420px;height:350px'></iframe>"
         + "<div class='content'>页面结构改变了</div>"
     )
+
+
+# ---- regression fixtures for review findings
+
+LOGIN_FRAME_CAPTCHA_QUERY = (
+    "https://login.taobao.com/member/login.jhtml?style=mini&redirectURL=https%3A%2F%2Fs.taobao.com%2Fsearch"
+    "%3Fq%3Dx%26captcha%3D1&from=punish"
+)
+
+
+def baxia_login_captcha_query_search() -> str:
+    """Login-origin frame whose QUERY mentions captcha/punish; the path is a plain login path."""
+    return page(logged_out_nav() + baxia_dialog(LOGIN_FRAME_CAPTCHA_QUERY))
+
+
+def baxia_login_over_product(item_id: str) -> str:
+    """A real product page with a full-screen baxia login modal on top."""
+    return modern_detail(item_id, extra=baxia_dialog(LOGIN_FRAME))
+
+
+def review_mentions_delisted(item_id: str) -> str:
+    """A live product whose review and description text happen to contain a delisting phrase."""
+    return modern_detail(item_id).replace(
+        "保温效果不错，合成评价文本。", "上次买的款式商品已下架了，这次补货很开心。"
+    ).replace(
+        "</body>", "<div class='desc--wrap'>卖家说明：旧款宝贝已下架，本链接为新款。</div></body>"
+    )
+
+
+def account_text_inside_crop(item_id: str) -> str:
+    """Unlabelled account strings inside the title/price/image box, plus loose text in an ancestor."""
+    return modern_detail(item_id).replace(
+        "<div class='info'>", "<div class='info'>synthetic_account_loose_text"
+    ).replace(
+        "<div class='Price--root'>",
+        "<div class='x9k2' style='height:30px'>synthetic_account_unlabelled</div>"
+        "<div class='x9k3' style='visibility:hidden'><span style='visibility:visible'>synthetic_account_optin</span></div>"
+        "<div class='Price--root'>",
+    )

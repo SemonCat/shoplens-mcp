@@ -152,3 +152,17 @@ def test_parse_price_split_elements():
     p = parse_price("¥\n17\n.79\n1000+人付款")
     assert (p["amount"], p["amount_max"], p["currency"]) == ("17.79", None, "CNY")
     assert parse_price("满2件 ¥ 17 . 79")["amount"] == "17.79"
+
+
+def test_clean_text_drops_all_hidden_categories():
+    hidden = "\u061c\u00ad\U000e0041\U000e0042\ud800\ue000\u2066"
+    assert clean_text(f"a{hidden}b") == "a b"
+    assert clean_text("合成\U000e0069\U000e0067\U000e006e商品") == "合成 商品"
+
+
+def test_parse_price_rmb_and_yuan_suffix():
+    p = parse_price("RMB 39")
+    assert (p["amount"], p["currency"]) == ("39.00", "CNY")
+    assert parse_price("RM 12.50")["currency"] == "MYR"
+    p = parse_price("39.9元 2件8折")
+    assert (p["amount"], p["currency"]) == ("39.90", "CNY")

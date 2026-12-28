@@ -163,13 +163,15 @@ def validate_limit(limit: object) -> int:
 
 # ------------------------------------------------------------- sanitizing page data
 
-_INVISIBLE = re.compile(r"[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+# Control, format (bidi marks, soft hyphen, zero-width, tag characters), surrogate and private-use.
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co"})
 
 
 def clean_text(value: object, limit: int = 300) -> str | None:
     if not isinstance(value, str):
         return None
-    text = " ".join(_INVISIBLE.sub(" ", value).split())[:limit].strip()
+    visible = "".join(" " if unicodedata.category(ch) in _HIDDEN_CATEGORIES else ch for ch in value)
+    text = " ".join(visible.split())[:limit].strip()
     return text or None
 
 
@@ -190,8 +192,8 @@ def clean_image_url(value: object) -> str | None:
 
 
 _CURRENCIES = (
-    ("NT$", "TWD"), ("HK$", "HKD"), ("US$", "USD"), ("S$", "SGD"), ("RM", "MYR"),
-    ("¥", "CNY"), ("￥", "CNY"), ("RMB", "CNY"), ("元", "CNY"),
+    ("NT$", "TWD"), ("HK$", "HKD"), ("US$", "USD"), ("S$", "SGD"), ("RMB", "CNY"), ("RM", "MYR"),
+    ("¥", "CNY"), ("￥", "CNY"), ("元", "CNY"),
 )
 _NUM = r"([0-9]{1,9}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
 
@@ -204,8 +206,12 @@ def parse_price(value: object) -> dict | None:
     text = re.sub(r"(\d)\s*\.\s*(\d)", r"\1.\2", text)
     currency = next((code for sym, code in _CURRENCIES if sym in text), None)
     pattern = re.compile(_NUM + r"(?:\s*[-~～—]\s*[¥￥]?\s*" + _NUM + ")?")
-    sym_at = min((i for i in (text.find(s) for s, _ in _CURRENCIES) if i >= 0), default=0)
-    m = pattern.search(text, sym_at) or pattern.search(text)
+    prefixes = [i for i in (text.find(s) for s, _ in _CURRENCIES if s != "元") if i >= 0]
+    m = None
+    if not prefixes and "元" in text:
+        # "元" is a suffix: take the amount written right before it ("39.9元 2件8折").
+        m = re.search(pattern.pattern + r"\s*元", text)
+    m = m or pattern.search(text, min(prefixes, default=0)) or pattern.search(text)
     if not m:
         return None
     try:
@@ -252,6 +258,18 @@ PROBE_JS = r"""
   const body = document.body ? clean(document.body.innerText, 40000) : '';
   const hasText = (arr) => arr.some((t) => body.includes(t));
   const anyShown = (sel) => all(sel).some(shown);
+  // Page-level notices only: ignore phrases inside reviews, descriptions or recommendations.
+  const USER_TEXT = RECO + ',[class*="comment" i],[class*="review" i],[class*="rateContent" i],[class*="rate-" i],' +
+                    '[class*="evaluat" i],[class*="desc" i],[id*="desc" i]';
+  const pageText = (arr) => {
+    if (!hasText(arr) || !document.body) return false;
+    const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      const el = n.parentElement;
+      if (el && arr.some((t) => n.nodeValue.includes(t)) && !el.closest(USER_TEXT) && shown(el)) return true;
+    }
+    return false;
+  };
   // A modal counts only if it is actually on top: hit-test points inside it.
   // Login frames that are embedded but offscreen, hidden or covered do not count.
   const onTop = (el) => {
@@ -268,7 +286,11 @@ PROBE_JS = r"""
   const srcHost = (s) => { try { return new URL(s, location.href).hostname.toLowerCase(); } catch (e) { return ''; } };
   const isLoginSrc = (f) => /^(login\.(taobao|tmall)\.com|havanalogin\.taobao\.com|passport\.(taobao|tmall)\.com)$/
     .test(srcHost(f.getAttribute('src') || ''));
-  const isChallengeSrc = (f) => /_____tmd_____|punish|captcha/i.test(f.getAttribute('src') || '');
+  // Path only: login frames carry words like "captcha" inside their query (redirectURL=...).
+  const isChallengeSrc = (f) => {
+    try { return /_____tmd_____|punish|captcha/i.test(new URL(f.getAttribute('src') || '', location.href).pathname); }
+    catch (e) { return false; }
+  };
   const topFrames = all('iframe').filter(modal);
   const slider = all('#nc_1_wrapper,#nc_1_n1z,.nc_wrapper,.nc-container,[class*="captcha" i],#baxia-punish').some(modal);
   let baxiaLogin = false, baxiaOther = false;
@@ -287,8 +309,8 @@ PROBE_JS = r"""
                        '[class*="login-dialog" i],[class*="loginPopup" i]').some(modal),
     login_text: hasText(['请登录后', '登录后查看', '请先登录', '亲，请登录']),
     loading: hasText(['加载中']),
-    unavailable: hasText(['您查看的宝贝不存在', '宝贝不存在', '此宝贝已下架', '宝贝已下架', '商品已下架',
-                          '您查看的商品找不到了', '该商品已下柜', '商品已经下架', '此商品已下架']),
+    unavailable: pageText(['您查看的宝贝不存在', '宝贝不存在', '此宝贝已下架', '宝贝已下架', '商品已下架',
+                           '您查看的商品找不到了', '该商品已下柜', '商品已经下架', '此商品已下架']),
     empty: anyShown('[class*="emptyResult" i],[class*="noResult" i],[class*="searchEmpty" i]') ||
            hasText(['没有找到相关宝贝', '没有找到与', '抱歉，没有找到', '未找到相关宝贝', '没有找到相关的宝贝']),
   };
@@ -324,6 +346,12 @@ PROBE_JS = r"""
                         '[data-title-main]'],
                        (el) => text(el).length >= 2);
   if (!titleEl) { out.detail = null; return out; }
+  // A login modal blocks the product when it covers the title or is a full-screen baxia login.
+  const tr = titleEl.getBoundingClientRect();
+  const tx = tr.left + tr.width / 2, ty = tr.top + tr.height / 2;
+  const tHit = (tx >= 0 && ty >= 0 && tx < window.innerWidth && ty < window.innerHeight)
+    ? document.elementFromPoint(tx, ty) : titleEl;
+  out.login_blocking = out.login_overlay && (baxiaLogin || !(tHit && (tHit === titleEl || titleEl.contains(tHit))));
   const near = (el) => Math.abs(docTop(el) - docTop(titleEl)) < 900;
   const priceEl = pick(['[class*="highlightPrice--"]', '[class*="Price--priceText"]', '[class*="priceText--"]',
                         '#J_PromoPriceNum', '#J_StrPrice', '.tm-promo-price', '.tm-price', '[class*="price" i]'],
@@ -370,10 +398,25 @@ PROBE_JS = r"""
 
   if (mode === 'shot') {
     const main = [titleEl, priceEl, imgEl].filter(Boolean);
-    const SENS = '#J_SiteNav,.site-nav,[class*="siteNav" i],[class*="topbar" i],[class*="qrcode" i],[id*="qrcode" i],' +
-                 '[class*="qr-code" i],[class*="erweima" i],[class*="login" i],[id*="login" i],[class*="userInfo" i],' +
-                 '[class*="nick" i],[class*="avatar" i],iframe,canvas,video';
-    const hide = (el) => { if (!main.some((m) => el.contains(m))) el.style.setProperty('visibility', 'hidden', 'important'); };
+    // Allowlist: only the main elements, their descendants and their ancestors' boxes stay visible.
+    // opacity hides a whole subtree (descendants cannot opt back in, unlike visibility).
+    const hide = (el) => { if (!main.some((m) => el.contains(m))) el.style.setProperty('opacity', '0', 'important'); };
+    for (const el of all('body *')) {
+      if (!main.some((m) => el.contains(m) || m.contains(el))) hide(el);
+    }
+    // Ancestors stay visible, so hide their own loose text (e.g. an unlabelled account name).
+    for (const anc of all('body, body *').filter((el) => main.some((m) => el !== m && el.contains(m)))) {
+      for (const node of Array.from(anc.childNodes)) {
+        if (node.nodeType !== 3 || !node.nodeValue.trim()) continue;
+        const span = document.createElement('span');
+        span.style.setProperty('opacity', '0', 'important');
+        anc.replaceChild(span, node);
+        span.appendChild(node);
+      }
+    }
+    // Inside the main elements: still hide anything that looks private or is an embedded frame.
+    const SENS = '[class*="qrcode" i],[id*="qrcode" i],[class*="qr-code" i],[class*="erweima" i],[class*="login" i],' +
+                 '[id*="login" i],[class*="userInfo" i],[class*="nick" i],[class*="avatar" i],iframe,canvas,video';
     all(SENS).forEach(hide);
     for (const el of all('body *')) {
       const p = getComputedStyle(el).position;
@@ -499,6 +542,8 @@ def classify_detail(probe: dict, requested: ItemRef) -> dict:
         raise ShopLensError("unknown", "product_content_not_found")
     if _flag(probe, "unavailable"):
         raise ShopLensError("unavailable", "unavailable_marker")
+    if _flag(probe, "login_blocking"):
+        raise ShopLensError("login_required", "login_modal_blocks_product")
     canonical_hint = _check_hint(raw.get("canonical"), final)
     og_hint = _check_hint(raw.get("og_url"), final)
 
@@ -759,12 +804,18 @@ class TaobaoProvider:
                 timeout=self.settings.nav_timeout_s * 1000,
             )
             guard.check()
+            # Something may have appeared between hiding and capture: re-check, discard on doubt.
+            after = await page.evaluate(PROBE_JS, "detail")
+            guard.check()
+            classify_detail(after, ref)
+            if _flag(after, "login_overlay"):
+                raise ShopLensError("login_required", "login_overlay_appeared_during_capture")
             meta = {
                 "ok": True, "status": "ok", "platform": "taobao",
                 "item_id": result["item_id"], "canonical_url": result["canonical_url"],
                 "verified": True, "title": result["title"],
                 "crop": {"width": round(w), "height": round(h)},
-                "note": "僅擷取已驗證的商品主區塊；導覽列、帳號、QR code 與浮動元件已隱藏。",
+                "note": "僅保留已驗證商品的標題、價格與主圖元素；其他元素（含導覽列、帳號、QR code、浮動元件）擷取前已隱藏。",
                 "content_trust": "untrusted_page_text",
             }
             return image, meta
