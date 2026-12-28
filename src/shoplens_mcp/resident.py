@@ -41,7 +41,9 @@ log = logging.getLogger("shoplens_mcp")
 
 CONTROL_STOP = b"stop\n"
 CONTROL_ACK = b"stopping\n"
-READY_ENV = "SHOPLENS_RESIDENT_READY"  # a nonce: `resident start` waits for "READY <nonce>"
+# Set only by `resident start` for its own child: "<fd>:<nonce>". The fd is a pipe that
+# `start` created and passed with pass_fds; the child writes "READY <nonce>" to it once.
+READY_ENV = "SHOPLENS_RESIDENT_READY"
 IN_MAX = 1 << 20  # largest client -> daemon message line (requests are small)
 OUT_MAX = 64 << 20  # largest daemon -> client line (a screenshot is base64 in one line)
 MAX_CLIENTS = 8
@@ -73,6 +75,10 @@ RESIDENT_PREFS: dict[str, Any] = {
     "privacy.clearOnShutdown.sessions": False,  # would end logins that a restart could keep
     "privacy.clearOnShutdown.cookies": False,
     "privacy.clearOnShutdown.offlineApps": False,
+    # Recent Firefox (the bundled 159 build included) reads the _v2 names instead.
+    "privacy.clearOnShutdown_v2.cookiesAndStorage": False,
+    "privacy.clearOnShutdown_v2.cache": True,
+    "privacy.clearOnShutdown_v2.historyFormDataAndDownloads": True,
     "privacy.sanitize.sanitizeOnShutdown": True,
 }
 
@@ -589,7 +595,7 @@ def run_daemon() -> int:
     """Foreground daemon: runs until SIGTERM/SIGINT or `resident stop`, then shuts down cleanly."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="shoplens: %(levelname)s %(message)s")
     os.environ.setdefault("CAMOUCAT_TELEMETRY", "0")
-    ready_nonce = os.environ.pop(READY_ENV, "")
+    ready = _take_ready_channel(os.environ.pop(READY_ENV, ""))
 
     async def main() -> int:
         daemon = ResidentDaemon()
@@ -601,9 +607,13 @@ def run_daemon() -> int:
         except ResidentError as err:
             print(MESSAGES[err.code], file=sys.stderr)
             return 3 if err.code == "already_running" else 1
-        if ready_nonce:
+        if ready is not None:
             # Only now (lock held, browser up and unverified, sockets published) is it ready.
-            os.write(1, f"READY {ready_nonce}\n".encode())
+            fd, nonce = ready
+            with contextlib.suppress(OSError):
+                os.write(fd, f"READY {nonce}\n".encode())
+            with contextlib.suppress(OSError):
+                os.close(fd)
         print(f"shoplens: 常駐程序已啟動（auth: {status['auth']}）。", file=sys.stderr)
         try:
             await daemon.stopped.wait()
@@ -612,7 +622,33 @@ def run_daemon() -> int:
         print("shoplens: 常駐程序已結束。", file=sys.stderr)
         return 0
 
-    return asyncio.run(main())
+    try:
+        return asyncio.run(main())
+    finally:
+        if ready is not None:
+            with contextlib.suppress(OSError):
+                os.close(ready[0])
+
+
+def _take_ready_channel(value: str) -> tuple[int, str] | None:
+    """The readiness pipe `resident start` handed to this process, or None.
+
+    Only an inherited pipe (never stdin/stdout/stderr) with a well-formed nonce is used;
+    anything else is ignored, so the variable cannot redirect output to another file.
+    """
+    fd_text, _, nonce = value.partition(":")
+    if not (fd_text.isdigit() and len(nonce) == 32 and all(c in "0123456789abcdef" for c in nonce)):
+        return None
+    fd = int(fd_text)
+    if fd <= 2:
+        return None
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return None
+        os.set_inheritable(fd, False)  # not passed on to the browser
+    except OSError:
+        return None
+    return fd, nonce
 
 
 def open_private_log(path: Path) -> int:
@@ -632,7 +668,6 @@ def open_private_log(path: Path) -> int:
 def start_daemon(timeout: float = 90) -> int:
     """Start the daemon in the background; succeed only on its own readiness line."""
     import secrets
-    import selectors
 
     paths = resident_paths()
     if running_pid(paths.lock) is not None:
@@ -645,31 +680,55 @@ def start_daemon(timeout: float = 90) -> int:
         print(MESSAGES[err.code], file=sys.stderr)
         return 1
     nonce = secrets.token_hex(16)
+    proc = None
+    ready_r = ready_w = -1
     try:
+        ready_r, ready_w = os.pipe()  # a dedicated readiness channel; stdout is not used for it
+        os.set_inheritable(ready_w, True)
         proc = subprocess.Popen(
             [sys.executable, "-m", "shoplens_mcp", "resident", "run"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log_fd, start_new_session=True,
-            close_fds=True, env={**os.environ, READY_ENV: nonce},
+            stdin=subprocess.DEVNULL, stdout=log_fd, stderr=log_fd, start_new_session=True,
+            close_fds=True, pass_fds=(ready_w,), env={**os.environ, READY_ENV: f"{ready_w}:{nonce}"},
         )
+        os.close(ready_w)
+        ready_w = -1  # only the child holds the write end now: EOF means it exited or gave up
+        if _wait_ready(ready_r, f"READY {nonce}\n".encode(), time.monotonic() + timeout):
+            print(f"常駐程序已啟動（pid {proc.pid}）。登入狀態尚未確認：`shoplens-mcp resident status`。")
+            proc = None  # running as intended; not ours to stop
+            return 0
+        code = _stop_child(proc)
+        proc = None
+        print(MESSAGES["already_running" if code == 3 else "start_failed"], file=sys.stderr)
+        return 3 if code == 3 else 1
     finally:
-        os.close(log_fd)
-    expected = f"READY {nonce}\n".encode()
+        if proc is not None:  # an error before the outcome was known: never leave it running
+            _stop_child(proc)
+        for fd in (ready_r, ready_w, log_fd):
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
+def _wait_ready(fd: int, expected: bytes, deadline: float) -> bool:
+    """True once exactly `expected` arrives on the readiness pipe before the deadline."""
+    import selectors
+
     buf = b""
-    deadline = time.monotonic() + timeout
     with selectors.DefaultSelector() as sel:
-        sel.register(proc.stdout, selectors.EVENT_READ)
-        while time.monotonic() < deadline and len(buf) < 256:
-            if not sel.select(timeout=max(0.0, deadline - time.monotonic())):
-                break
-            chunk = os.read(proc.stdout.fileno(), 256)
+        sel.register(fd, selectors.EVENT_READ)
+        while len(buf) < len(expected):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not sel.select(timeout=remaining):
+                return False
+            chunk = os.read(fd, len(expected) - len(buf))
             if not chunk:
-                break  # the child exited (or closed stdout) without becoming ready
+                return False  # the child exited or closed the channel without becoming ready
             buf += chunk
-            if expected in buf:
-                proc.stdout.close()  # the child only writes this one line
-                print(f"常駐程序已啟動（pid {proc.pid}）。登入狀態尚未確認：`shoplens-mcp resident status --verify`。")
-                return 0
-    # Not ready: this child is ours, so stopping it is safe; never leave it running.
+    return buf == expected
+
+
+def _stop_child(proc: subprocess.Popen) -> int:
+    """Stop a child this process started (never a pid from a file), returning its exit code."""
     code = proc.poll()
     if code is None:
         proc.terminate()
@@ -678,9 +737,7 @@ def start_daemon(timeout: float = 90) -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
             code = proc.wait()
-    proc.stdout.close()
-    print(MESSAGES["already_running" if code == 3 else "start_failed"], file=sys.stderr)
-    return 3 if code == 3 else 1
+    return code
 
 
 async def request_stop(paths: ResidentPaths, timeout: float = 30) -> bool:

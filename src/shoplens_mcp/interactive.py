@@ -156,6 +156,7 @@ class InteractiveSession(BrowserSession):
         self._verification: dict | None = None  # search/detail outcome of the last verdict
         self._verify_task: asyncio.Future | None = None  # the explicit verify() in flight, if any
         self._verify_gen = -1
+        self._verify_waiters = 0  # callers still waiting on _verify_task
         self._gen = 0
         self._login_page: Any = None
         self._login_end: str | None = None  # set when the login tab is closed by the guard or a crash
@@ -250,22 +251,31 @@ class InteractiveSession(BrowserSession):
         Refused while starting, logging in or lost. Concurrent calls share the one check in
         flight (single flight) instead of each sending their own traffic.
         """
-        running = self._verify_task
-        if running is not None and not running.done() and self._verify_gen == self._gen:
-            with contextlib.suppress(Exception):
-                await asyncio.shield(running)
-            return self.status()
-        if self._state not in _BLOCKING and self._state != "verifying":
+        task = self._verify_task
+        if task is None or task.done() or self._verify_gen != self._gen:
+            if self._state in _BLOCKING or self._state == "verifying":
+                return self.status()
             task = self._verify_task = asyncio.ensure_future(self._run_verify(self._gen))
             self._verify_gen = self._gen
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                if not task.done():
-                    task.cancel()  # the caller left: _run_verify restores the previous state
+            self._verify_waiters = 0
+        # Every caller, the starter included, is one waiter of this task; a caller that leaves
+        # only removes itself, and the check is cancelled when its last waiter has left.
+        self._verify_waiters += 1
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task is self._verify_task:
+                self._verify_waiters -= 1
+                if self._verify_waiters == 0 and not task.done():
+                    task.cancel()  # nobody waits any more: _run_verify restores the previous state
                     with contextlib.suppress(BaseException):
                         await task
-                raise
+            raise
+        except Exception:
+            pass  # the outcome is recorded in the session state
+        else:
+            if task is self._verify_task:
+                self._verify_waiters -= 1
         return self.status()
 
     async def close(self) -> None:
