@@ -724,18 +724,18 @@ class TaobaoProvider:
         self.settings = session.settings
         bind = getattr(session, "bind_verifier", None)
         if bind is not None:  # interactive session: handback is checked with a protected read
-            bind(lambda: self._run(self._verify_login))
+            bind(lambda: self._run(self._verify_login, timeout=self.settings.call_timeout_s * 2))
 
-    async def _run(self, coro_fn: Any, *args: Any) -> Any:
+    async def _run(self, coro_fn: Any, *args: Any, timeout: float | None = None) -> Any:
         try:
-            return await self._run_raw(coro_fn, *args)
+            return await self._run_raw(coro_fn, *args, timeout=timeout)
         except ShopLensError as err:
             translate = getattr(self.session, "translate_error", None)
             raise (translate(err) if translate is not None else err) from None
 
-    async def _run_raw(self, coro_fn: Any, *args: Any) -> Any:
+    async def _run_raw(self, coro_fn: Any, *args: Any, timeout: float | None = None) -> Any:
         try:
-            async with asyncio.timeout(self.settings.call_timeout_s):
+            async with asyncio.timeout(timeout or self.settings.call_timeout_s):
                 return await coro_fn(*args)
         except ShopLensError:
             raise
@@ -895,28 +895,75 @@ class TaobaoProvider:
             "message": "已有登入狀態檔，尚未線上驗證。" if live else "登入狀態檔中沒有有效的登入 cookie。",
         }
         if verify and live:
-            result.update(await self._run(self._verify_login))
+            result.update(await self._run(self._verify_login, timeout=self.settings.call_timeout_s * 2))
         return result
 
     async def _verify_login(self) -> dict:
-        """Logged in only if real result cards load with no login modal on top.
+        """Strict online check: a search, then a verified detail page of one of its candidates.
 
-        A state file or cookie names alone are not treated as proof of login.
+        Search cards alone are not proof: a session can show search results and still be
+        sent to the login page on product pages. Logged in only if a candidate's exact
+        HTTPS URL (Tmall host kept) opens as a verified product with the same item ID.
+        Price and reviews are not required. A state file or cookies are never proof.
         """
-        async with self.session.page() as page:
-            try:
-                guard = await self._open(page, search_url(LOGIN_PROBE_QUERY))
-                probe = await self._settle(page, guard, "search", self._search_ready(5))
-                result = classify_search(probe, 5)
-            except ShopLensError as err:
-                if err.status in ("login_required", "challenge", "unknown"):
-                    return {"logged_in": False if err.status == "login_required" else None,
-                            "verified_live": True, "live_status": err.status,
-                            "message": "線上驗證未通過。"}
+        out: dict[str, Any] = {"verified_live": True, "search_status": None, "detail_status": None,
+                               "failed_step": None, "detail_has_price": None, "probe_host": None}
+        try:
+            search = await self._search(LOGIN_PROBE_QUERY, 5)
+        except ShopLensError as err:
+            if err.status in VERIFY_SESSION_STATUSES:
                 raise
-            ok = result["status"] == "ok"
-            return {"logged_in": True if ok else None, "verified_live": True, "live_status": result["status"],
-                    "message": "線上搜尋已載入商品卡片。" if ok else "搜尋無結果，無法確認登入。"}
+            out["search_status"] = err.status
+            return _verify_result(out, err.status, "search")
+        out["search_status"] = search["status"]
+        if not search["candidates"]:
+            return _verify_result(out, "unknown", "search")
+        last = "unknown"
+        for cand in search["candidates"][:VERIFY_MAX_CANDIDATES]:
+            ref = parse_final_item_url(cand.get("url") or "")
+            if ref is None:
+                continue
+            out["probe_host"] = ref.host
+            try:
+                detail = await self._detail(ref)
+            except ShopLensError as err:
+                if err.status in VERIFY_SESSION_STATUSES:
+                    raise
+                out["detail_status"] = last = err.status
+                if err.status in ("login_required", "challenge"):
+                    return _verify_result(out, err.status, "detail")
+                continue  # delisted or unreadable product: try the next candidate
+            if detail.get("verified") is not True or detail.get("item_id") != ref.item_id:
+                out["detail_status"] = last = "unknown"
+                continue
+            out["detail_status"] = "ok"
+            out["detail_has_price"] = detail.get("price") is not None
+            return _verify_result(out, "ok", None)
+        out["detail_status"] = last
+        return _verify_result(out, "unknown", "detail")
+
+
+VERIFY_MAX_CANDIDATES = 2
+# Session-level outcomes are not verdicts about the site login; callers handle them.
+VERIFY_SESSION_STATUSES = frozenset({"session_lost", "login_in_progress", "busy", "browser_unavailable"})
+_VERIFY_MESSAGES = {
+    ("ok", None): "線上驗證成功：搜尋結果中的商品以同一工作階段開啟詳情頁，且商品 ID 相符。這是當下的確認。",
+    ("login_required", "search"): "線上驗證未通過：搜尋頁要求登入。",
+    ("login_required", "detail"): "線上驗證未通過：搜尋可用，但商品詳情頁要求登入（登入不完整或已過期）。",
+    ("challenge", "search"): "線上驗證未通過：搜尋頁出現人機驗證。",
+    ("challenge", "detail"): "線上驗證未通過：商品詳情頁出現人機驗證。",
+}
+
+
+def _verify_result(out: dict, status: str, step: str | None) -> dict:
+    live = status if status in ("ok", "login_required", "challenge") else "unknown"
+    out.update(
+        live_status=live,
+        failed_step=step,
+        logged_in=True if live == "ok" else False if live == "login_required" else None,
+        message=_VERIFY_MESSAGES.get((live, step), "無法完成「搜尋→商品詳情」驗證，未確認登入。"),
+    )
+    return out
 
 
 AUTH_COOKIES = frozenset({"cookie2", "unb", "_l_g_", "sgcookie", "cookie17", "_nk_"})

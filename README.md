@@ -74,7 +74,9 @@ uv run shoplens-mcp login
 
 重新登入後，執行中的 server 會在狀態檔變更且沒有其他分頁開啟時自動重啟瀏覽器並載入新狀態，不需要重啟 server。若現有狀態檔損壞、過大或不是一般檔案，`login` 會以空白狀態登入並覆寫它。
 
-**有狀態檔不代表已登入。** 淘寶可能在載入狀態後仍再次要求登入（實測中搜尋與商品詳情都出現過）。`check_login` 不帶 `verify` 時只回報狀態檔與 cookie 是否存在（`logged_in: null`）；只有 `verify=true` 且搜尋頁實際載入商品卡片、畫面最上層沒有登入彈窗時，才回報 `logged_in: true`。
+**有狀態檔不代表已登入。** 淘寶可能在載入狀態後仍再次要求登入（實測中搜尋與商品詳情都出現過）。`check_login` 不帶 `verify` 時只回報狀態檔與 cookie 是否存在（`logged_in: null`）；只有 `verify=true` 且通過下方的「嚴格線上驗證」時，才回報 `logged_in: true`。
+
+**嚴格線上驗證**（一般、互動與常駐模式的 `check_login(verify=true)`，以及互動／常駐模式的交回確認都使用）：只看搜尋結果不夠，實測中曾出現搜尋可用、商品詳情卻被導向登入頁。驗證步驟為：以固定關鍵字搜尋 → 取搜尋候選的 **HTTPS 網址原樣**（天貓候選保留 `detail.tmall.com`）→ 開啟商品詳情並驗證最終商品 ID 與主商品內容。只有詳情頁驗證出**同一個商品 ID** 才算成功；不需要價格或評價（缺價格時以 `detail_has_price: false` 回報，不影響判定）。第一個候選若下架或無法判讀，最多再試一個。回傳欄位：`live_status`（`ok`／`login_required`／`challenge`／`unknown`）、`failed_step`（`search` 或 `detail`）、`search_status`、`detail_status`、`detail_has_price`、`probe_host`。例如 `live_status: "login_required"`、`failed_step: "detail"` 表示搜尋可用但商品頁要求登入。
 
 檢查登入狀態：
 
@@ -96,12 +98,12 @@ uv run shoplens-mcp smoke --interactive --query 保温杯           # 人工登�
 
 1. 啟動後 server 先完成 MCP 握手（不等瀏覽器），再於背景開啟有視窗的瀏覽器：一個空白分頁（讓瀏覽器在登入分頁關閉後繼續存在），以及**唯一一個**登入分頁（固定為 `https://login.taobao.com/member/login.jhtml`）。
 2. 你在視窗中人工登入（含任何驗證；本工具不會代為處理）。從 `start_login` 起到交回確認完成，所有工具**立即**回傳 `login_in_progress`（在排隊等待分頁名額之前就拒絕），不會開啟或讀取任何頁面。若開始登入時還有先前的工具頁面在執行（包括正在開啟中的頁面），登入分頁會等它們關閉；超過「單次呼叫逾時＋5 秒」仍未關閉時不開登入分頁，狀態為 `unknown`（`reason: tool_pages_still_open`），可再呼叫 `start_login`。人工互動不經過 stdin（stdin 是 MCP 協定通道）。
-3. **關閉登入分頁**（保留空白分頁）即交回控制。登入流程留下的彈出視窗會先被關閉；確認完成前工具仍回傳 `login_in_progress`（`reason: "verifying"`），只有確認本身可以讀取頁面。被導覽防護關閉或當掉的登入分頁不算交回，狀態為 `unknown`（`reason` 為 `login_tab_left_allowlist` 或 `login_tab_crashed`），需要重新 `start_login`。server 接著做一次受保護的讀取：以固定關鍵字搜尋，只有實際載入商品卡片且畫面最上層沒有登入彈窗，才回報 `auth: "logged_in"`。
+3. **關閉登入分頁**（保留空白分頁）即交回控制。登入流程留下的彈出視窗會先被關閉；確認完成前工具仍回傳 `login_in_progress`（`reason: "verifying"`），只有確認本身可以讀取頁面。被導覽防護關閉或當掉的登入分頁不算交回，狀態為 `unknown`（`reason` 為 `login_tab_left_allowlist` 或 `login_tab_crashed`），需要重新 `start_login`。server 接著做一次嚴格線上驗證（搜尋 → 候選的 HTTPS 網址 → 驗證同一商品 ID 的詳情頁，見上方說明），通過才回報 `auth: "logged_in"`；未通過時 `reason` 會指出步驟，例如 `verify_detail_login_required`，`check_login` 的 `verification` 欄位列出搜尋與詳情各自的結果。
 4. 之後以 `check_login` 查看狀態；`check_login(verify=true)` 會再做一次確認。登入過期（工具遇到登入要求）時狀態變成 `expired`，呼叫 `start_login` 在同一個瀏覽器 context 重試。`start_login` 立即回傳，登入分頁在背景開啟；重複呼叫只會把現有的登入分頁帶到前景，不會開第二個。若還有工具頁面在執行，會先等它們結束才開登入分頁。工具失敗時不會自動開始登入。每次登入有自己的世代編號：較早的確認結果、分頁事件或中斷後的結果都不會改寫新一次登入的狀態。
 
 `verified_live: true` 只代表**這一次登入**在交回後讀到了確認結果；新的登入開始、或確認時逾時／載入失敗都會讓它變回 `false`。
 
-`check_login` 在互動模式回傳 `auth`：`starting`、`login_in_progress`、`verifying`、`logged_in`、`login_required`、`expired`、`challenge`、`unknown`、`session_lost`、`browser_unavailable`、`stopped`。`logged_in` 只是**當下**的確認，不保證之後不會過期。
+`check_login` 在互動模式回傳 `auth`：`unverified`（僅常駐模式：瀏覽器已開啟但這次啟動後尚未確認）、`starting`、`login_in_progress`、`verifying`、`logged_in`、`login_required`、`expired`、`challenge`、`unknown`、`session_lost`、`browser_unavailable`、`stopped`。`logged_in` 只是**當下**的確認，不保證之後不會過期。
 
 限制與要求：
 
@@ -127,6 +129,27 @@ status = await session.wait_handback(timeout) # 等登入分頁關閉並完成�
 await provider.search("保温杯", 5)             # 同一個 context
 await session.close()
 ```
+
+## 常駐模式（選用，實驗性，僅 POSIX）
+
+互動模式的登入只活在一個 MCP server 程序裡，client 一結束就沒了。常駐模式改由一個**本機常駐程序**持有有視窗的 Camoucat 與**一個專用的私有持久設定檔**，MCP client 透過私有 Unix socket 連進來共用同一個瀏覽器 context；client 斷線、閒置都不會關閉瀏覽器。
+
+```bash
+uv run shoplens-mcp resident start            # 背景啟動（或 resident run 在前景執行）；不會開啟登入分頁
+uv run shoplens-mcp resident status --verify  # 線上做一次嚴格驗證（搜尋→商品詳情）
+uv run shoplens-mcp resident stop             # 正常結束：關閉瀏覽器並寫回設定檔
+```
+
+MCP client 設定改用 `["run", "--directory", "/path/to/shoplens-mcp", "shoplens-mcp", "serve", "--resident"]`：它只把 stdio 上的 MCP 訊息原樣轉送到常駐程序（每行有大小上限）；常駐程序沒有在執行時立即以錯誤結束，不會自行啟動瀏覽器。工具與互動模式相同（含 `start_login`）。
+
+- **作業系統與畫面**：Linux 或 macOS；常駐程序需要圖形介面（`DISPLAY`／`WAYLAND_DISPLAY`）。啟動與結束都要明確執行，不會自動安裝成系統服務。
+- **登入**：啟動時狀態一律是 `unverified`，不信任也不還原任何先前的登入狀態。新的 client 先呼叫 `check_login(verify=true)`；若設定檔內仍有可用的登入，驗證通過就不需重新登入。需要登入時才呼叫 `start_login`，在同一個視窗人工登入後關閉登入分頁交回，流程與互動模式相同（開始登入後所有工具立即回傳 `login_in_progress`，直到確認完成）。不會自動登入、不會自動解驗證。
+- **登入不會永久有效**：瀏覽器一直開著時，同一個 context 的 cookie 才會持續存在。常駐程序或瀏覽器重啟後，只有網站寫成**持久 cookie** 的部分可能留在設定檔裡；**session cookie 會遺失**（為避免還原過期狀態，已關閉 Firefox 的工作階段還原）。實測中重啟後曾出現搜尋可用但商品詳情要求登入，所以重啟後一定要重新驗證，需要時重新人工登入。網站也可能隨時讓登入失效；工具遇到登入要求時，`logged_in` 會立刻變成 `expired`／`login_required`，不會繼續顯示已登入。
+- **瀏覽器中斷**（當掉、視窗被關閉）：所有工具回傳 `session_lost`，不會自動重開；呼叫 `start_login` 會以同一個設定檔重新開啟瀏覽器並開登入分頁。
+- **私有檔案**：全部在 `$XDG_STATE_HOME/shoplens-mcp/resident/`（預設 `~/.local/state/…`）：`profile/`（設定檔）、`sock`（socket，權限 `0600`）、`lock`（記錄 pid）、`log`（`resident start` 的記錄，只含固定訊息與例外類別名稱）。目錄權限 `0700`，拒絕符號連結與非本人擁有的路徑；這些路徑都不能由 client 指定。`XDG_STATE_HOME` 太長時（socket 路徑上限約 100 位元組）會拒絕啟動。這不是你平常使用的瀏覽器設定檔。
+- **只有一個常駐程序**：以檔案鎖保證同一設定檔只有一個程序（同時啟動也一樣），第二個會回報已在執行。只有持有鎖的程序會刪除殘留的 socket，而且只刪 socket，其他檔案不碰。
+- **socket 只說 MCP**：沒有 HTTP、TCP、CDP，也沒有任意指令、腳本或檔案操作。Linux 上會檢查連線者的 uid；其他系統依賴目錄權限。同時最多 8 個 client；過大或格式錯誤的訊息只會中斷那一條連線。client 中途離開時，它尚未完成的呼叫會被取消、分頁關閉，常駐瀏覽器與登入不受影響。
+- **替代方案**：常駐程序無法使用時，改用一般模式（狀態檔）或 `serve --interactive`。
 
 ## MCP 設定
 
@@ -205,8 +228,8 @@ taobao://item.taobao.com/item.htm?id=<商品 ID>
 | `timeout` / `busy` | 逾時／同時請求過多 |
 | `browser_unavailable` | 找不到或無法啟動瀏覽器 |
 | `load_failed` | 頁面載入失敗 |
-| `login_in_progress` | （互動模式）瀏覽器啟動中（`reason: session_starting`）、登入分頁開啟中（`login_tab_open`）或交回後確認中（`verifying`）；立即回傳，不排隊、不開啟頁面 |
-| `session_lost` | （互動模式）工作階段尚未啟動、已關閉或瀏覽器中斷（`browser_disconnected`）；登入已遺失，需 `start_login` |
+| `login_in_progress` | （互動／常駐模式）瀏覽器啟動中（`reason: session_starting`）、登入分頁開啟中（`login_tab_open`）或交回後確認中（`verifying`）；立即回傳，不排隊、不開啟頁面 |
+| `session_lost` | （互動／常駐模式）工作階段尚未啟動、已關閉或瀏覽器中斷（`browser_disconnected`）；登入已遺失，需 `start_login` |
 | `save_failed` | （`login` 指令）登入狀態檔的目錄或檔案無法寫入，未寫入任何內容 |
 | `unknown` | 頁面無法確認（例如最終商品 ID 不符、頁面指向其他商品、找不到主商品內容、被導向允許清單外的網址、搜尋頁既無結果也無「沒有找到」標記） |
 

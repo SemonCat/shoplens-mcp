@@ -157,6 +157,15 @@ def main(argv: list[str] | None = None) -> int:
     p_serve = sub.add_parser("serve", help="以 stdio 執行 MCP server（預設）")
     p_serve.add_argument("--interactive", action="store_true",
                          help="同一工作階段人工登入：開啟有視窗的瀏覽器與登入分頁，不讀寫狀態檔（需要圖形介面）")
+    p_serve.add_argument("--resident", action="store_true",
+                         help="連到本機常駐程序（shoplens-mcp resident start），共用同一個瀏覽器與登入")
+    p_res = sub.add_parser("resident", help="（POSIX，選用）常駐的有視窗瀏覽器，跨 MCP client 共用登入")
+    res_sub = p_res.add_subparsers(dest="resident_cmd", required=True)
+    res_sub.add_parser("run", help="在前景執行常駐程序（Ctrl-C 或 SIGTERM 正常結束）")
+    res_sub.add_parser("start", help="在背景啟動常駐程序並等待就緒（不會開啟登入分頁）")
+    res_sub.add_parser("stop", help="正常結束常駐程序（關閉瀏覽器並寫回設定檔）")
+    p_res_status = res_sub.add_parser("status", help="查看常駐程序與登入狀態")
+    p_res_status.add_argument("--verify", action="store_true", help="連網做一次「搜尋→商品詳情」驗證")
     sub.add_parser("login", help="開啟本機瀏覽器讓你人工登入淘寶，並儲存私有狀態檔")
     p_check = sub.add_parser("check-login", help="檢查本機登入狀態檔")
     p_check.add_argument("--verify", action="store_true", help="連線到淘寶做一次線上驗證")
@@ -168,10 +177,25 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd in (None, "serve"):
+        if getattr(args, "resident", False):
+            if getattr(args, "interactive", False):
+                parser.error("--resident 與 --interactive 不能同時使用")
+            from .resident import serve_proxy
+
+            return serve_proxy()
         from .server import serve
 
         serve(interactive=getattr(args, "interactive", False))
         return 0
+    if args.cmd == "resident":
+        from . import resident
+
+        return {
+            "run": resident.run_daemon,
+            "start": resident.start_daemon,
+            "stop": resident.stop_daemon,
+            "status": lambda: resident.status_daemon(args.verify),
+        }[args.resident_cmd]()
     os.environ.setdefault("CAMOUCAT_TELEMETRY", "0")
     if args.cmd == "login":
         return asyncio.run(_login())

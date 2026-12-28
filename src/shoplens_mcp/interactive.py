@@ -100,6 +100,7 @@ WEBAUTHN_OFF_JS = r"""
 # Tools are refused in these states without touching any page ("verifying" admits the verifier only).
 _BLOCKING = {"stopped", "starting", "login_in_progress", "session_lost", "browser_unavailable"}
 _VERIFIED = {"logged_in", "login_required", "expired", "challenge", "unknown"}
+_VERIFY_DETAIL_KEYS = ("search_status", "detail_status", "failed_step", "detail_has_price", "probe_host")
 
 # Set only around the verifier call: (session id, generation) that may pass the "verifying" gate.
 _VERIFY_PERMIT: contextvars.ContextVar[tuple[int, int] | None] = contextvars.ContextVar(
@@ -110,7 +111,8 @@ MESSAGES = {
     "starting": "正在啟動瀏覽器與登入分頁。",
     "login_in_progress": "請在瀏覽器的登入分頁完成登入，完成後關閉登入分頁以交回控制。",
     "verifying": "登入分頁已關閉，正在以受保護的搜尋頁確認登入；確認完成前工具不會執行。",
-    "logged_in": "已確認：同一工作階段的搜尋頁載入了商品卡片，且沒有登入彈窗。這是當下的確認，不保證之後不會過期。",
+    "logged_in": "已確認：同一工作階段搜尋到商品，並以其 HTTPS 網址開啟詳情頁驗證了相同商品 ID。這是當下的確認，不保證之後不會過期。",
+    "unverified": "瀏覽器已開啟，但這次啟動後尚未確認登入。請呼叫 check_login(verify=true)；需要登入時呼叫 start_login。",
     "login_required": "確認結果：仍需要登入。請呼叫 start_login 在同一工作階段重試。",
     "expired": "先前已確認登入，但之後的請求被要求登入（可能已過期）。請呼叫 start_login 在同一工作階段重試。",
     "challenge": "確認時出現人機驗證。本工具不會處理驗證；可呼叫 start_login 讓你人工處理後再交回。",
@@ -124,6 +126,7 @@ class InteractiveSession(BrowserSession):
     """A headed browser whose single context is shared by the login tab and all tools."""
 
     interactive = True
+    mode = "interactive"
     drain_grace_s = 5.0  # beyond call_timeout_s, how long a login waits for tool pages in flight
 
     def __init__(
@@ -150,6 +153,7 @@ class InteractiveSession(BrowserSession):
         self._state = "stopped"
         self._reason: str | None = None
         self._verified_at: float | None = None
+        self._verification: dict | None = None  # search/detail outcome of the last verdict
         self._gen = 0
         self._login_page: Any = None
         self._login_end: str | None = None  # set when the login tab is closed by the guard or a crash
@@ -186,12 +190,13 @@ class InteractiveSession(BrowserSession):
         verified = self._verified_at is not None and st in _VERIFIED
         return {
             "ok": True,
-            "mode": "interactive",
+            "mode": self.mode,
             "auth": st,
             "logged_in": logged_in,
             "verified_live": verified,
             "verified_age_s": int(time.time() - self._verified_at) if verified else None,
             "login_tab_open": self._login_open(),
+            "verification": dict(self._verification) if verified and self._verification else None,
             "reason": self._reason,
             "message": MESSAGES[st],
         }
@@ -292,8 +297,12 @@ class InteractiveSession(BrowserSession):
         browser.on("disconnected", lambda *_: self._on_disconnect())
 
     def translate_error(self, err: ShopLensError) -> ShopLensError:
-        if err.status == "login_required" and self._state == "logged_in":
-            self._set("expired", "tool_saw_login_required")
+        if err.status == "login_required":
+            # Never keep reporting a login that a tool has just seen fail.
+            if self._state == "logged_in":
+                self._set("expired", "tool_saw_login_required")
+            elif self._state == "unverified":
+                self._set("login_required", "tool_saw_login_required")
         if err.status not in ("session_lost", "login_in_progress") and self._browser is not None and not self._alive():
             self._on_disconnect()
             return ShopLensError("session_lost", "browser_disconnected")
@@ -310,6 +319,7 @@ class InteractiveSession(BrowserSession):
         self._handback = asyncio.Event()
         self._login_end = None
         self._verified_at = None  # a new login has not been verified yet
+        self._verification = None
         self._set(state, None)
 
     def _end_login(self, state: str, reason: str | None) -> None:
@@ -384,9 +394,7 @@ class InteractiveSession(BrowserSession):
                 if gen != self._gen:
                     return
                 if fresh:
-                    await self._teardown_locked()
-                    await self._launch()
-                    self._keeper = await self._context.new_page()
+                    await self._launch_fresh()
                 login = await self._context.new_page()
                 if gen != self._gen:
                     await _quiet_close(login)
@@ -418,6 +426,12 @@ class InteractiveSession(BrowserSession):
             await login.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=self.settings.nav_timeout_s * 1000)
         with contextlib.suppress(Exception):
             await login.bring_to_front()
+
+    async def _launch_fresh(self) -> None:
+        """Launch a new browser and its keeper tab (caller holds _lock)."""
+        await self._teardown_locked()
+        await self._launch()
+        self._keeper = await self._context.new_page()
 
     def _login_crashed(self, page: Any, gen: int) -> None:
         if gen == self._gen and page is self._login_page:
@@ -481,9 +495,13 @@ class InteractiveSession(BrowserSession):
             _VERIFY_PERMIT.reset(token)
         if gen != self._gen or self._state != "verifying":
             return  # stale: a new login, a disconnect or a close happened meanwhile
-        live = result.get("live_status") if isinstance(result, dict) else None
+        result = result if isinstance(result, dict) else {}
+        live = result.get("live_status")
         state = {"ok": "logged_in", "login_required": "login_required", "challenge": "challenge"}.get(live, "unknown")
-        self._set(state, None if state == "logged_in" else f"verify_{live}")
+        step = result.get("failed_step") if result.get("failed_step") in ("search", "detail") else None
+        reason = f"verify_{step}_{live}" if step else f"verify_{live}"
+        self._set(state, None if state == "logged_in" else reason)
+        self._verification = {k: result.get(k) for k in _VERIFY_DETAIL_KEYS if k in result} or None
         self._verified_at = time.time()
 
     def _on_disconnect(self) -> None:
