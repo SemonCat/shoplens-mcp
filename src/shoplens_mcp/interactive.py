@@ -252,6 +252,10 @@ class InteractiveSession(BrowserSession):
         flight (single flight) instead of each sending their own traffic.
         """
         task = self._verify_task
+        if task is not None and not task.done() and task.cancelling():
+            # The check is being cancelled (its last waiter left) and is still unwinding, e.g.
+            # closing its page: joining would only hand this caller that cancellation.
+            return self.status()
         if task is None or task.done() or self._verify_gen != self._gen:
             if self._state in _BLOCKING or self._state == "verifying":
                 return self.status()
@@ -283,9 +287,13 @@ class InteractiveSession(BrowserSession):
         self._gen += 1  # everything still running belongs to a finished generation
         try:
             tasks = list(self._tasks)
+            verify_task = self._verify_task
+            if verify_task is not None and not verify_task.done():
+                tasks.append(verify_task)  # an explicit verify() still running or unwinding
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            self._verify_waiters = 0
             self._login_page = self._keeper = None
             self._tool_pages.clear()
             await super().close()
