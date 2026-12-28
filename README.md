@@ -1,0 +1,187 @@
+# ShopLens MCP（alpha）
+
+唯讀的淘寶商品查詢 MCP server。透過 [Camoucat](https://pypi.org/project/camoucat/) 瀏覽器在本機開啟淘寶頁面，以 MCP stdio 提供搜尋、商品詳情、登入狀態檢查與商品主區塊截圖。
+
+> **狀態：alpha，真實網站端對端流程尚未通過。**
+> 自動測試全部使用手寫的合成頁面（離線）。在真實淘寶上的人工試用中，已登入的瀏覽器曾**間歇性**看到搜尋結果的商品連結，但端對端流程（搜尋 → 商品詳情）**沒有通過**：網站再次要求登入（包含商品詳情頁），工具因此回傳 `login_required`。本專案不保證任何真實頁面能成功擷取；淘寶的頁面結構、風控與登入流程經常變動。失敗時工具會回傳明確的錯誤狀態，不會假裝成功。
+
+- 平台：**僅淘寶／天貓商品頁**（其他平台尚未支援）
+- 授權：MIT
+
+## 工具
+
+| 工具 | 說明 |
+| --- | --- |
+| `check_login(verify=false)` | 檢查本機登入狀態檔。預設不連網；`verify=true` 時以固定的中性關鍵字搜尋一次來線上確認。不回傳帳號、cookie 名稱或值。 |
+| `search_products(query, limit=10)` | 搜尋淘寶，回傳**未驗證**候選：商品 ID、標準網址、標題、價格、店鋪、圖片。`limit` 1–20。 |
+| `get_product_detail(item)` | 開啟單一商品頁，驗證最終網址的商品 ID 與主商品內容後，回傳標題、價格／幣別、店鋪、主圖、標準網址、商品 ID，以及可見的規格（SKU）與評價摘要。 |
+| `take_screenshot(item)` | 只擷取**已驗證**商品頁的主商品區塊（標題、價格、主圖），以 MCP image（JPEG）回傳。不擷取整頁，並隱藏導覽列、帳號、QR code 與浮動元件。 |
+
+四個工具都標註為 `readOnlyHint=true`、`destructiveHint=false`、`idempotentHint=true`。沒有任意網址、點擊、輸入、下載、檔案路徑或執行 JavaScript 的工具。
+
+`item` 只接受：
+
+- 商品 ID（純數字），或
+- `https://item.taobao.com/item.htm?id=…`、`https://detail.tmall.com/item.htm?id=…`（也接受 `http://`）
+
+網址會被嚴格解析（主機需完全相符，不可含帳密、連接埠或其他路徑），然後**只用商品 ID 重建**；其他參數（例如 `spm`、追蹤參數）一律丟棄。
+
+## 安裝
+
+需求：Linux／macOS、Python 3.12、[uv](https://docs.astral.sh/uv/)。
+
+```bash
+git clone https://github.com/SemonCat/shoplens-mcp.git
+cd shoplens-mcp
+uv sync
+```
+
+### 瀏覽器
+
+本 server **不會自動下載瀏覽器**，也不會清理 Camoucat 的快取。請事先安裝與 `camoucat==0.5.12` 配對的瀏覽器：
+
+```bash
+uv run camoucat fetch
+```
+
+或以環境變數指定已安裝的執行檔：
+
+```bash
+export SHOPLENS_BROWSER_PATH=/path/to/camoucat/browser/executable
+```
+
+找不到瀏覽器時，工具回傳 `browser_unavailable`。
+
+## 登入（本機、人工）
+
+```bash
+uv run shoplens-mcp login
+```
+
+會開啟一個獨立的瀏覽器視窗（需要圖形介面與互動式終端機）。請**自行**完成淘寶登入與任何驗證，回到終端機按 Enter 後，只把淘寶／天貓網域的 cookie 與 storage 存到私有狀態檔：
+
+- 預設位置：`$XDG_STATE_HOME/shoplens-mcp/taobao-storage-state.json`（通常是 `~/.local/state/shoplens-mcp/…`），在專案目錄之外
+- 目錄權限 `0700`、檔案權限 `0600`，原子寫入
+- 也可用 `SHOPLENS_TAOBAO_STATE=/path/to/state.json` 指定（Playwright storage state 格式）。server 只讀取，不會寫回。
+
+本工具**不會**自動解滑塊、驗證碼或任何人機驗證。
+
+**有狀態檔不代表已登入。** 淘寶可能在載入狀態後仍再次要求登入（實測中搜尋與商品詳情都出現過）。`check_login` 不帶 `verify` 時只回報狀態檔與 cookie 是否存在（`logged_in: null`）；只有 `verify=true` 且搜尋頁實際載入商品卡片、畫面最上層沒有登入彈窗時，才回報 `logged_in: true`。
+
+檢查登入狀態：
+
+```bash
+uv run shoplens-mcp check-login            # 只看本機狀態檔
+uv run shoplens-mcp check-login --verify   # 連網確認一次
+```
+
+## MCP 設定
+
+Claude Code：
+
+```bash
+claude mcp add shoplens -- uv run --directory /path/to/shoplens-mcp shoplens-mcp
+```
+
+一般 MCP client（JSON）：
+
+```json
+{
+  "mcpServers": {
+    "shoplens": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/shoplens-mcp", "shoplens-mcp"],
+      "env": {
+        "SHOPLENS_TAOBAO_STATE": "/path/to/private/taobao-storage-state.json"
+      }
+    }
+  }
+}
+```
+
+server 的 stdout 只輸出 MCP 協定訊息；程式內部把 fd 1 導向 stderr，所以函式庫或子程序的雜訊不會破壞協定。
+
+## 環境變數
+
+| 變數 | 預設 | 說明 |
+| --- | --- | --- |
+| `SHOPLENS_TAOBAO_STATE` | `$XDG_STATE_HOME/shoplens-mcp/taobao-storage-state.json` | 登入狀態檔 |
+| `SHOPLENS_BROWSER_PATH` | （Camoucat 已安裝的配對版本） | 瀏覽器執行檔 |
+| `SHOPLENS_HEADLESS` | `1` | `0` 顯示視窗（除錯用） |
+| `SHOPLENS_MAX_PAGES` | `2` | 同時開啟的分頁上限（1–4），超過的請求排隊 |
+| `SHOPLENS_QUEUE_TIMEOUT_S` | `30` | 排隊逾時，逾時回傳 `busy` |
+| `SHOPLENS_CALL_TIMEOUT_S` | `75` | 單次工具呼叫總逾時 |
+| `SHOPLENS_NAV_TIMEOUT_S` | `30` | 單次導覽逾時 |
+| `SHOPLENS_SETTLE_S` | `15` | 等待頁面內容出現的上限 |
+| `SHOPLENS_IDLE_CLOSE_S` | `300` | 閒置多久後關閉瀏覽器 |
+
+Camoucat 的匿名遙測一律關閉（`telemetry=False`）。
+
+## 回傳與狀態
+
+成功時 `ok: true`；`search_products` 的 `status` 可能是 `ok` 或 `empty`（**只有**頁面明確顯示「沒有找到」才是 `empty`）。
+
+失敗時工具結果為 `isError: true`，內容為固定格式：
+
+```json
+{"ok": false, "status": "login_required", "reason": "redirect_login", "message": "…"}
+```
+
+| `status` | 意義 |
+| --- | --- |
+| `invalid_input` | 輸入不是商品 ID 或允許清單內的商品網址、關鍵字或數量不合法 |
+| `login_required` | 被導向登入頁、畫面最上層有登入彈窗（例如 `.baxia-dialog` 內嵌登入網域的 iframe），或頁面只顯示「亲，请登录」而沒有結果 |
+| `challenge` | 畫面最上層出現滑塊／驗證框，或被導向驗證／限制存取頁；登入彈窗與真正的驗證同時出現時以 `challenge` 回報 |
+| `unavailable` | 商品不存在或已下架 |
+| `timeout` / `busy` | 逾時／同時請求過多 |
+| `browser_unavailable` | 找不到或無法啟動瀏覽器 |
+| `load_failed` | 頁面載入失敗 |
+| `unknown` | 頁面無法確認（例如最終商品 ID 不符、頁面指向其他商品、找不到主商品內容、被導向允許清單外的網址、搜尋頁既無結果也無「沒有找到」標記） |
+
+`reason` 與 `message` 都是程式內的固定字串，不含頁面文字、網址、查詢字串、路徑或例外訊息。
+
+### 驗證規則
+
+- 搜尋結果是**未驗證候選**（`verified: false`），只保留能被嚴格解析成允許清單商品網址的連結，排除廣告連結、偽造網域與推薦區塊，並依商品 ID 去重。
+- 商品詳情／截圖：最終網址必須是允許清單內的商品頁，且商品 ID 與要求的相同（淘寶轉到天貓可接受）；頁面的 canonical／og:url 若指向其他商品則拒絕；標題必須來自主商品區（排除「猜你喜歡」、推薦、相似商品、頁尾等區塊），價格與主圖必須在標題附近。否則不回傳資料。
+
+## 隱私與安全
+
+- 頁面內容一律視為**不可信**：擷取腳本只回傳字串，Python 端再驗證型別、移除控制字元與雙向文字字元、限制長度。圖片網址只接受 alicdn 等淘寶 CDN，並移除查詢參數。回傳內容標註 `content_trust: "untrusted_page_text"`，請勿把頁面文字當成指令。
+- 導覽防護：主框架只能前往允許清單（商品頁、搜尋頁）；其他導覽（登入頁、驗證頁、外部網站）被攔截並只記錄類別。瀏覽器自行跟隨的 HTTP 轉址無法事先攔截，因此會在發現時立即關閉分頁，且每次擷取前都重新檢查最終網址。彈出視窗、對話框與下載一律關閉或取消；Service Worker、WebRTC、媒體與 WebSocket 均停用。
+- 不記錄網址、查詢字串、cookie 或頁面文字；錯誤只記錄例外類別名稱到 stderr。
+- 登入狀態只載入／儲存淘寶與天貓網域的資料，存放在專案目錄外、權限 `0600`。`.gitignore` 排除 `*storage-state*.json` 與 `*.har`。
+- 截圖只截主商品區塊；若出現登入彈窗（可能含 QR code）則拒絕截圖。
+
+## 限制
+
+- **真實網站端對端未通過**：實測中搜尋連結曾間歇出現，但流程被登入要求擋下。選擇器依據合成頁面與觀察到的結構撰寫，實際頁面可能不同而導致 `unknown` 或 `login_required`。
+- 登入彈窗以「是否真的在畫面最上層」判斷（hit testing）：成功的搜尋頁也可能內嵌被遮住或在畫面外的登入 iframe，這些不算登入要求。
+- 搜尋頁顯示「加载中」時會等待到逾時上限，不會把尚未載入當成「沒有結果」。
+- 淘寶搜尋通常需要登入；頻繁使用可能觸發風控驗證，本工具不會處理驗證。
+- 只擷取頁面上**可見**的規格與評價摘要，不展開、不點擊、不翻頁；評價只取文字，不含使用者名稱或頭像。
+- 價格是頁面顯示價（可能是促銷或券後價），幣別只在頁面有明確符號時才填入。
+- HTTP 轉址到允許清單外網址時，該請求在被發現前已由瀏覽器送出（之後立即關閉分頁，不讀取內容）。
+- 每次啟動瀏覽器會產生新的瀏覽器指紋，可能與登入時不同而增加風控機率。
+- 只支援 Linux／macOS；未在 Windows 測試。
+
+## 測試
+
+```bash
+uv run pytest                     # 離線單元測試＋stdio client smoke
+```
+
+需要本機已安裝 Camoucat 瀏覽器的離線 DOM 測試（合成頁面，所有請求都在本機回應或中止，未攔截的請求被導向關閉的本機 proxy 連接埠，不會連網）：
+
+```bash
+SHOPLENS_BROWSER_PATH=/path/to/browser uv run pytest tests/test_browser_dom.py
+```
+
+選用的真實網站 smoke（需連網與登入狀態；搜尋 → 以第一個候選的網址查詳情（保留天貓網域）→ 確認商品 ID 一致）：
+
+```bash
+uv run shoplens-mcp smoke --query 保温杯
+SHOPLENS_LIVE_SMOKE=1 SHOPLENS_LIVE_QUERY=保温杯 uv run pytest -m live -s
+```
+
+smoke 只輸出狀態碼與是否取得各欄位，不輸出網址或頁面內容。

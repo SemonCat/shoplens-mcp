@@ -1,0 +1,45 @@
+[project]
+name = "shoplens-mcp"
+version = "0.1.0a0"
+description = "Read-only Taobao product lookup MCP server (alpha)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.13"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "camoucat==0.5.12",
+    "mcp>=1.20,<2",
+]
+
+[project.scripts]
+shoplens-mcp = "shoplens_mcp:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "browser: needs a locally installed Camoucat binary (offline, synthetic pages only)",
+    "live: real network to Taobao; opt-in via SHOPLENS_LIVE_SMOKE=1",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM"]
+ignore = ["E501"]
