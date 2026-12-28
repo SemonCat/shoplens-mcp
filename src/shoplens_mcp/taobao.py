@@ -42,11 +42,29 @@ _ID_RE = re.compile(r"[1-9][0-9]{5,19}")
 _BAD_CHARS = re.compile(r"[\s\x00-\x1f\x7f\\]")
 
 
+TAOBAO_APP_ITEM = "taobao://item.taobao.com/item.htm?id="
+
+
+def taobao_app_url(item_id: object) -> str:
+    """Taobao App deep link for a product, built only from a validated numeric item ID.
+
+    The same form is used for Tmall products (the item ID is shared). This is an output
+    for people to tap; it is never accepted as a tool input or navigated to.
+    """
+    if not isinstance(item_id, str) or not _ID_RE.fullmatch(item_id):
+        raise ValueError("invalid item id")
+    return TAOBAO_APP_ITEM + item_id
+
+
 @dataclass(frozen=True)
 class ItemRef:
     item_id: str
     host: str = "item.taobao.com"
     path: str = "/item.htm"
+
+    @property
+    def app_url(self) -> str:
+        return taobao_app_url(self.item_id)
 
     @property
     def url(self) -> str:
@@ -487,6 +505,7 @@ def normalize_candidates(probe: dict, limit: int) -> list[dict]:
         out.append({
             "item_id": ref.item_id,
             "url": ItemRef(ref.item_id, ref.host, ref.path).url,
+            "app_url": ref.app_url,
             "title": title,
             "price": parse_price(item.get("price_text")),
             "shop": {"name": shop} if shop else None,
@@ -584,6 +603,7 @@ def classify_detail(probe: dict, requested: ItemRef) -> dict:
         "platform": "taobao",
         "item_id": final.item_id,
         "canonical_url": final.url,
+        "app_url": final.app_url,
         "verified": True,
         "verification": {
             "final_url_item_id_match": True,
@@ -598,6 +618,19 @@ def classify_detail(probe: dict, requested: ItemRef) -> dict:
         "variants": variants or None,
         "reviews": {"count_text": count_text, "snippets": snippets} if (count_text or snippets) else None,
         "notices": notices,
+        "content_trust": "untrusted_page_text",
+    }
+
+
+def screenshot_meta(result: dict, width: float, height: float) -> dict:
+    """Metadata returned with a screenshot of a product verified by classify_detail()."""
+    return {
+        "ok": True, "status": "ok", "platform": "taobao",
+        "item_id": result["item_id"], "canonical_url": result["canonical_url"],
+        "app_url": result["app_url"],
+        "verified": True, "title": result["title"],
+        "crop": {"width": round(width), "height": round(height)},
+        "note": "僅保留已驗證商品的標題、價格與主圖元素；其他元素（含導覽列、帳號、QR code、浮動元件）擷取前已隱藏。",
         "content_trust": "untrusted_page_text",
     }
 
@@ -835,15 +868,7 @@ class TaobaoProvider:
             classify_detail(after, ref)
             if _flag(after, "login_overlay"):
                 raise ShopLensError("login_required", "login_overlay_appeared_during_capture")
-            meta = {
-                "ok": True, "status": "ok", "platform": "taobao",
-                "item_id": result["item_id"], "canonical_url": result["canonical_url"],
-                "verified": True, "title": result["title"],
-                "crop": {"width": round(w), "height": round(h)},
-                "note": "僅保留已驗證商品的標題、價格與主圖元素；其他元素（含導覽列、帳號、QR code、浮動元件）擷取前已隱藏。",
-                "content_trust": "untrusted_page_text",
-            }
-            return image, meta
+            return image, screenshot_meta(result, w, h)
 
     # ---- login
 

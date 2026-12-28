@@ -19,8 +19,8 @@
 | 工具 | 說明 |
 | --- | --- |
 | `check_login(verify=false)` | 檢查本機登入狀態檔。預設不連網；`verify=true` 時以固定的中性關鍵字搜尋一次來線上確認。不回傳帳號、cookie 名稱或值。 |
-| `search_products(query, limit=10)` | 搜尋淘寶，回傳**未驗證**候選：商品 ID、標準網址、標題、價格、店鋪、圖片。`limit` 1–20。 |
-| `get_product_detail(item)` | 開啟單一商品頁，驗證最終網址的商品 ID 與主商品內容後，回傳標題、價格／幣別、店鋪、主圖、標準網址、商品 ID，以及可見的規格（SKU）與評價摘要。 |
+| `search_products(query, limit=10)` | 搜尋淘寶，回傳**未驗證**候選：商品 ID、標準網址、淘寶 App 連結 `app_url`、標題、價格、店鋪、圖片。`limit` 1–20。 |
+| `get_product_detail(item)` | 開啟單一商品頁，驗證最終網址的商品 ID 與主商品內容後，回傳標題、價格／幣別、店鋪、主圖、標準網址、淘寶 App 連結 `app_url`、商品 ID，以及可見的規格（SKU）與評價摘要。 |
 | `take_screenshot(item)` | 只擷取**已驗證**商品頁的主商品區塊（標題、價格、主圖），以 MCP image（JPEG）回傳。不擷取整頁；擷取前隱藏這三個元素以外的所有元素，擷取後再檢查一次，出現登入彈窗或驗證就丟棄圖片。 |
 
 四個工具都標註為 `readOnlyHint=true`、`destructiveHint=false`、`idempotentHint=true`。沒有任意網址、點擊、輸入、下載、檔案路徑或執行 JavaScript 的工具。
@@ -173,6 +173,20 @@ server 的 stdout 只輸出 MCP 協定訊息；程式內部把 fd 1 導向 stder
 Camoucat 的匿名遙測一律關閉（`telemetry=False`）。
 
 ## 回傳與狀態
+
+### 淘寶 App 連結（`app_url`）
+
+搜尋候選、已驗證的商品詳情與截圖中繼資料都多一個 `app_url`，格式固定為：
+
+```
+taobao://item.taobao.com/item.htm?id=<商品 ID>
+```
+
+- 只由驗證過的純數字商品 ID 組成，不含任何追蹤參數或內嵌網址；天貓商品也使用同一個商品 ID 與同一格式。
+- 原有的 HTTPS 欄位（搜尋的 `url`、詳情與截圖的 `canonical_url`）意義與網域都不變（天貓仍是 `detail.tmall.com`）。
+- 建議 MCP client 顯示商品時**先**提供可點擊的 `app_url`，**再**附上 HTTPS 網址作為備用。
+- 呼叫工具時請用商品 ID 或 HTTPS 網址；工具**不接受** `taobao://` 或其他自訂 scheme，也不會導覽到它們。
+- 限制：這個格式是在手機上人工測試過的形式，但能否開啟取決於裝置是否安裝淘寶 App、App 版本與地區，以及 client 是否允許點擊自訂 scheme 連結；桌面環境通常無法開啟，請改用 HTTPS 網址。搜尋候選的 `app_url` 與 `url` 一樣是**未驗證**的。失敗結果不含 `app_url`。
 
 成功時 `ok: true`；`search_products` 的 `status` 可能是 `ok` 或 `empty`（**只有**頁面明確顯示「沒有找到」才是 `empty`）。
 
