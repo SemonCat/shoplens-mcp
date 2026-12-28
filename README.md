@@ -77,6 +77,49 @@ uv run shoplens-mcp check-login            # 只看本機狀態檔
 uv run shoplens-mcp check-login --verify   # 連網確認一次
 ```
 
+## 互動式同一工作階段登入（選用，實驗性）
+
+預設模式不變（狀態檔 + `shoplens-mcp login`）。互動模式改為：**同一個有視窗的瀏覽器、同一個瀏覽器 context** 先讓你人工登入，之後的搜尋、詳情與截圖都在這個 context 執行，不讀也不寫狀態檔。
+
+```bash
+uv run shoplens-mcp serve --interactive                          # MCP server
+uv run shoplens-mcp smoke --interactive --query 保温杯           # 人工登入後跑一次搜尋→詳情→截圖
+```
+
+流程：
+
+1. 啟動後 server 先完成 MCP 握手（不等瀏覽器），再於背景開啟有視窗的瀏覽器：一個空白分頁（讓瀏覽器在登入分頁關閉後繼續存在），以及**唯一一個**登入分頁。
+2. 你在視窗中人工登入（含任何驗證；本工具不會代為處理）。這段期間所有工具立即回傳 `login_in_progress`，不會開啟或讀取任何頁面。人工互動不經過 stdin（stdin 是 MCP 協定通道）。
+3. **關閉登入分頁**（保留空白分頁）即交回控制。server 接著做一次受保護的讀取：以固定關鍵字搜尋，只有實際載入商品卡片且畫面最上層沒有登入彈窗，才回報 `auth: "logged_in"`。
+4. 之後以 `check_login` 查看狀態；`check_login(verify=true)` 會再做一次確認。登入過期（工具遇到登入要求）時狀態變成 `expired`，呼叫 `start_login` 在同一個瀏覽器 context 重試；重複呼叫只會把現有的登入分頁帶到前景，不會開第二個。若還有工具頁面在執行，會先等它們結束才開登入分頁。
+
+`check_login` 在互動模式回傳 `auth`：`starting`、`login_in_progress`、`verifying`、`logged_in`、`login_required`、`expired`、`challenge`、`unknown`、`session_lost`、`browser_unavailable`、`stopped`。`logged_in` 只是**當下**的確認，不保證之後不會過期。
+
+限制與要求：
+
+- **需要圖形介面**（X11／Wayland 的 `DISPLAY`／`WAYLAND_DISPLAY`），且 MCP client 啟動 server 的環境要能開視窗；沒有圖形介面時回報 `browser_unavailable`。工具執行時的分頁也會短暫出現在同一個視窗。
+- **登入只存在記憶體中的這個瀏覽器**：cookie 與 localStorage 屬於整個 context，所有分頁共用，不是每個分頁各自一份。server 重啟、瀏覽器關閉或當掉都會失去登入；不會自動存成狀態檔（也就不會儲存未經確認的狀態），需要重新人工登入。
+- 不會閒置關閉、不會因狀態檔改變而重啟、不會在中斷後自動重啟：瀏覽器中斷時所有工具回傳 `session_lost`，直到你呼叫 `start_login`（會開新的瀏覽器，舊登入不保留）。
+- 登入保護：啟動時以瀏覽器設定停用 WebAuthn／passkey，並在任何頁面載入前以 init script 移除 `PublicKeyCredential`、讓 `navigator.credentials.*` 一律拒絕（主框架、iframe、彈出視窗都適用），所以無法用 passkey 或安全金鑰登入，請改用 QR code、密碼或簡訊。瀏覽器的密碼儲存也關閉。
+- 這個 context 中所有分頁（含登入分頁的彈出視窗）的主框架導覽只允許 https 的 `taobao.com`、`tmall.com`、`tmall.hk`、`alipay.com` 網域；其他導覽被攔截。瀏覽器自行跟隨的 HTTP 轉址無法事先攔截，發現時會關閉該分頁。
+- 沒有遠端控制端點（不開 CDP／WebSocket 伺服器），沒有任意網址或指令輸入；登入網址固定。
+- 每個 server 程序各有自己的瀏覽器與登入；同時執行兩個互動式 server 會開兩個視窗。
+
+Python API（自行驗收或接自己的檢視器用）：
+
+```python
+from shoplens_mcp.interactive import InteractiveSession
+from shoplens_mcp.taobao import TaobaoProvider
+
+session = InteractiveSession()                 # headless=False；不讀寫狀態檔
+provider = TaobaoProvider(session)            # 綁定交回後的受保護讀取
+await session.begin_login()                   # 開瀏覽器與唯一的登入分頁後立即回傳
+session.login_page                            # 登入分頁（Playwright Page），未登入中為 None
+status = await session.wait_handback(timeout) # 等登入分頁關閉並完成確認；或 await session.handback()
+await provider.search("保温杯", 5)             # 同一個 context
+await session.close()
+```
+
 ## MCP 設定
 
 Claude Code：
@@ -101,6 +144,8 @@ claude mcp add shoplens -- uv run --directory /path/to/shoplens-mcp shoplens-mcp
 }
 ```
 
+互動模式把 `args` 改成 `["run", "--directory", "/path/to/shoplens-mcp", "shoplens-mcp", "serve", "--interactive"]`，並多一個 `start_login` 工具（非唯讀：會在本機開視窗）。
+
 server 的 stdout 只輸出 MCP 協定訊息；程式內部把 fd 1 導向 stderr，所以函式庫或子程序的雜訊不會破壞協定。
 
 ## 環境變數
@@ -115,7 +160,7 @@ server 的 stdout 只輸出 MCP 協定訊息；程式內部把 fd 1 導向 stder
 | `SHOPLENS_CALL_TIMEOUT_S` | `75` | 單次工具呼叫總逾時 |
 | `SHOPLENS_NAV_TIMEOUT_S` | `30` | 單次導覽逾時 |
 | `SHOPLENS_SETTLE_S` | `15` | 等待頁面內容出現的上限 |
-| `SHOPLENS_IDLE_CLOSE_S` | `300` | 閒置多久後關閉瀏覽器 |
+| `SHOPLENS_IDLE_CLOSE_S` | `300` | 閒置多久後關閉瀏覽器（互動模式不適用） |
 
 Camoucat 的匿名遙測一律關閉（`telemetry=False`）。
 
@@ -150,7 +195,7 @@ Camoucat 的匿名遙測一律關閉（`telemetry=False`）。
 ## 隱私與安全
 
 - 頁面內容一律視為**不可信**：擷取腳本只回傳字串，Python 端再驗證型別、移除控制字元與雙向文字字元、限制長度。圖片網址只接受 alicdn 等淘寶 CDN，並移除查詢參數。回傳內容標註 `content_trust: "untrusted_page_text"`，請勿把頁面文字當成指令。
-- 導覽防護：主框架只能前往允許清單（商品頁、搜尋頁）；其他導覽（登入頁、驗證頁、外部網站）被攔截並只記錄類別。瀏覽器自行跟隨的 HTTP 轉址無法事先攔截，因此會在發現時立即關閉分頁，且每次擷取前都重新檢查最終網址。彈出視窗、對話框與下載一律關閉或取消；Service Worker、WebRTC、媒體與 WebSocket 均停用。
+- 導覽防護：主框架只能前往允許清單（商品頁、搜尋頁）；其他導覽（登入頁、驗證頁、外部網站）被攔截並只記錄類別。瀏覽器自行跟隨的 HTTP 轉址無法事先攔截，因此會在發現時立即關閉分頁，且每次擷取前都重新檢查最終網址。彈出視窗、對話框與下載一律關閉或取消；Service Worker 與 WebRTC 停用，媒體請求被中止。**WebSocket 不受請求攔截控制**：Playwright 的 route 不會攔截 WebSocket 連線，頁面腳本仍可能自行開啟 WebSocket（本工具不讀取其內容）。
 - 不記錄網址、查詢字串、cookie 或頁面文字；錯誤只記錄例外類別名稱到 stderr。
 - 登入狀態只載入／儲存淘寶與天貓網域的資料，存放在專案目錄外、權限 `0600`。`.gitignore` 排除 `*storage-state*.json` 與 `*.har`。
 - 截圖採允許清單：只保留標題、價格、主圖元素（含其子元素），其他元素一律以 `opacity: 0` 隱藏（子元素無法自行恢復顯示），主元素祖先上的零散文字也會被隱藏；主元素內仍隱藏 QR code、登入、暱稱、頭像、iframe 等元素。若出現登入彈窗（可能含 QR code）則拒絕截圖，擷取後也會再檢查一次。這是盡力而為：祖先元素的背景圖片或 CSS 偽元素內容不會被隱藏。
@@ -181,10 +226,13 @@ uv run pytest                     # 離線單元測試＋stdio client smoke
 SHOPLENS_BROWSER_PATH=/path/to/browser uv run pytest tests/test_browser_dom.py
 ```
 
-選用的真實網站 smoke（需連網與登入狀態；搜尋 → 以第一個候選的網址查詳情（保留天貓網域）→ 確認商品 ID 一致）：
+互動模式的離線測試：`tests/test_interactive_session.py`（假瀏覽器，測生命週期與並行）；`tests/test_interactive_browser.py` 與 `tests/test_stdio_interactive.py`（無頭瀏覽器＋合成登入頁，以程式模擬人工登入與關閉登入分頁）。真正的有視窗人工登入只能人工驗收。
+
+選用的真實網站 smoke（需連網與登入；搜尋 → 以第一個候選的網址查詳情（保留天貓網域）→ 同一網址截圖 → 確認詳情與截圖的商品 ID 都一致、截圖是 JPEG。截圖只在記憶體中檢查，不寫檔）：
 
 ```bash
 uv run shoplens-mcp smoke --query 保温杯
+uv run shoplens-mcp smoke --interactive --query 保温杯 --login-timeout 900   # 需要圖形介面
 SHOPLENS_LIVE_SMOKE=1 SHOPLENS_LIVE_QUERY=保温杯 uv run pytest -m live -s
 ```
 

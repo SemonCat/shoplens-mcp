@@ -124,6 +124,21 @@ def is_allowed_main_url(url: str) -> bool:
     return (host, path) in REDIRECT_DETAIL_PATHS or (host, path) == SEARCH_PAGE
 
 
+# Interactive login: main-frame navigations (login tab, its popups, any tab of that context)
+# may only go to first-party login and account sites over https.
+LOGIN_NAV_DOMAINS = ("taobao.com", "tmall.com", "tmall.hk", "alipay.com")
+
+
+def is_login_nav_allowed(url: str) -> bool:
+    if url == "about:blank":
+        return True
+    split = _split_allowlisted(url)
+    if split is None or not url.lower().startswith("https://"):
+        return False
+    host = split[0]
+    return any(host == d or host.endswith("." + d) for d in LOGIN_NAV_DOMAINS)
+
+
 def categorize_blocked(url: str) -> str:
     """A fixed category for a navigation that was not allowed (the URL is discarded)."""
     try:
@@ -674,8 +689,18 @@ class TaobaoProvider:
     def __init__(self, session: BrowserSession) -> None:
         self.session = session
         self.settings = session.settings
+        bind = getattr(session, "bind_verifier", None)
+        if bind is not None:  # interactive session: handback is checked with a protected read
+            bind(lambda: self._run(self._verify_login))
 
     async def _run(self, coro_fn: Any, *args: Any) -> Any:
+        try:
+            return await self._run_raw(coro_fn, *args)
+        except ShopLensError as err:
+            translate = getattr(self.session, "translate_error", None)
+            raise (translate(err) if translate is not None else err) from None
+
+    async def _run_raw(self, coro_fn: Any, *args: Any) -> Any:
         try:
             async with asyncio.timeout(self.settings.call_timeout_s):
                 return await coro_fn(*args)
@@ -823,6 +848,9 @@ class TaobaoProvider:
     # ---- login
 
     async def check_login(self, verify: bool = False) -> dict:
+        if getattr(self.session, "interactive", False):
+            # Same-session mode: no state file is read; report the live session instead.
+            return await self.session.verify() if verify else self.session.status()
         path = self.session.state_file or state_path()
         state = load_state(path)
         if state is None:

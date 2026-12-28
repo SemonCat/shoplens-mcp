@@ -17,6 +17,9 @@ STATUS_MESSAGES: dict[str, str] = {
     "browser_unavailable": "找不到可用的 Camoucat 瀏覽器或無法啟動。",
     "load_failed": "頁面載入失敗。",
     "unknown": "無法確認頁面內容，未回傳任何未經驗證的結果。",
+    "login_in_progress": "互動式登入進行中（或瀏覽器啟動中）。請在登入視窗完成登入後關閉登入分頁，再重試。",
+    "session_lost": "互動式瀏覽器工作階段不可用（尚未啟動或已中斷），登入狀態已遺失。請呼叫 start_login 重新開始。",
+    "save_failed": "無法寫入登入狀態檔（目錄或檔案無法寫入）。",
 }
 
 

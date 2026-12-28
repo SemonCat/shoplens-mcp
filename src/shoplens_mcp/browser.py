@@ -48,6 +48,7 @@ class BrowserSession:
         self._browser: Any = None
         self._context: Any = None
         self._active = 0
+        self._open_pages = 0  # tool pages created and not yet closed
         self._idle_task: asyncio.Task | None = None
 
     @property
@@ -82,12 +83,16 @@ class BrowserSession:
             )
             if self._context_hook is not None:
                 await self._context_hook(context)
+            await self._setup_context(browser, context)
         except BaseException:
             with contextlib.suppress(Exception):
                 await manager.__aexit__(None, None, None)
             raise
         self._manager, self._browser, self._context = manager, browser, context
         return context
+
+    async def _setup_context(self, browser: Any, context: Any) -> None:
+        """Runs after the context exists and before any page does (subclass hook)."""
 
     def _state_sig(self) -> tuple[int, int] | None:
         if not self._use_state:
@@ -100,15 +105,35 @@ class BrowserSession:
 
     async def _ensure_context(self) -> Any:
         async with self._lock:
-            sig = self._state_sig()
-            if self._context is not None and self._browser is not None and self._browser.is_connected():
-                # A new login (state file changed) takes effect once no other page is open.
-                if sig == self._launched_sig or self._context.pages:
-                    return self._context
-            await self._teardown_locked()
-            context = await self._launch()
-            self._launched_sig = sig
-            return context
+            return await self._ensure_context_locked()
+
+    async def _ensure_context_locked(self) -> Any:
+        sig = self._state_sig()
+        if self._context is not None and self._browser is not None and self._browser.is_connected():
+            # A new login (state file changed) takes effect once no other page is open.
+            if sig == self._launched_sig or self._open_pages or self._context.pages:
+                return self._context
+        await self._teardown_locked()
+        context = await self._launch()
+        self._launched_sig = sig
+        return context
+
+    async def _open_page(self) -> Any:
+        # The page is created under the lock, so no relaunch can close the context between
+        # choosing it and opening a page in it, and the page is counted before the lock is released.
+        async with self._lock:
+            context = await self._ensure_context_locked()
+            page = await context.new_page()
+            self._open_pages += 1
+            return page
+
+    def _on_activity(self) -> None:
+        if self._idle_task is not None:
+            self._idle_task.cancel()
+            self._idle_task = None
+
+    def _on_idle(self) -> None:
+        self._idle_task = asyncio.get_running_loop().create_task(self._idle_close())
 
     async def _teardown_locked(self) -> None:
         manager, self._manager, self._browser, self._context = self._manager, None, None, None
@@ -123,22 +148,20 @@ class BrowserSession:
         except TimeoutError:
             raise ShopLensError("busy", "queue_timeout") from None
         self._active += 1
-        if self._idle_task is not None:
-            self._idle_task.cancel()
-            self._idle_task = None
         page = None
         try:
-            context = await self._ensure_context()
-            page = await context.new_page()
+            self._on_activity()  # may refuse the call (interactive mode); cleanup below still runs
+            page = await self._open_page()
             yield page
         finally:
             if page is not None:
+                self._open_pages -= 1
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(page.close(), 5)
             self._active -= 1
             self._sem.release()
             if self._active == 0:
-                self._idle_task = asyncio.get_running_loop().create_task(self._idle_close())
+                self._on_idle()
 
     async def _idle_close(self) -> None:
         await asyncio.sleep(self.settings.idle_close_s)

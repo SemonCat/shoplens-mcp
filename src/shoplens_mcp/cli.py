@@ -67,42 +67,81 @@ async def _check_login(verify: bool) -> int:
     return 0 if result.get("ok") else 1
 
 
-async def _smoke(query: str, limit: int) -> int:
-    """Live, opt-in: search, then verify that the first candidate's detail page matches it."""
+async def _smoke(query: str, limit: int, interactive: bool = False, login_timeout: float = 900) -> int:
+    """Live, opt-in: search, then detail and screenshot of the first candidate, matched by item ID.
+
+    With `interactive`, a headed browser opens a login tab first; the human logs in and
+    closes that tab, and the checks run in that same browser context.
+    """
     from .browser import BrowserSession
     from .taobao import TaobaoProvider
 
-    provider = TaobaoProvider(BrowserSession())
-    report: dict = {"search_status": None, "candidates": 0, "detail_status": None, "id_match": False}
+    report: dict = {"mode": "interactive" if interactive else "state_file", "search_status": None,
+                    "candidates": 0, "detail_status": None, "id_match": False}
+    if interactive:
+        from .interactive import InteractiveSession
+
+        session: BrowserSession = InteractiveSession()
+    else:
+        session = BrowserSession()
+    provider = TaobaoProvider(session)
     try:
-        try:
-            search = await provider.search(query, limit)
-        except ShopLensError as err:
-            report.update(search_status=err.status, search_reason=err.reason)
-            return _report(report, False)
-        report.update(search_status=search["status"], candidates=search["count"])
-        if not search["candidates"]:
-            return _report(report, False)
-        first = search["candidates"][0]
-        try:
-            detail = await provider.detail(first["url"])  # keeps the Tmall host
-        except ShopLensError as err:
-            report.update(detail_status=err.status, detail_reason=err.reason)
-            return _report(report, False)
-        report.update(
-            detail_status=detail["status"],
-            id_match=detail["item_id"] == first["item_id"],
-            verified=detail["verified"],
-            has_title=bool(detail["title"]),
-            has_price=detail["price"] is not None,
-            has_shop=detail["shop"] is not None,
-            has_image=detail["image_url"] is not None,
-            variant_groups=len(detail["variants"] or []),
-            has_reviews=detail["reviews"] is not None,
-        )
-        return _report(report, report["id_match"] and detail["verified"])
+        if interactive:
+            status = await session.begin_login()
+            if status["auth"] == "login_in_progress":
+                print("已開啟登入分頁。請在瀏覽器視窗中人工完成淘寶登入（含任何驗證），完成後關閉「登入分頁」"
+                      "（保留其他分頁）以交回控制。", file=sys.stderr)
+                status = await session.wait_handback(login_timeout)
+            report.update(auth=status["auth"], auth_reason=status["reason"])
+            if status["auth"] != "logged_in":
+                return _report(report, False)
+        return _report(report, await _smoke_checks(provider, query, limit, report))
     finally:
-        await provider.session.close()
+        await session.close()
+
+
+async def _smoke_checks(provider, query: str, limit: int, report: dict) -> bool:
+    try:
+        search = await provider.search(query, limit)
+    except ShopLensError as err:
+        report.update(search_status=err.status, search_reason=err.reason)
+        return False
+    report.update(search_status=search["status"], candidates=search["count"])
+    if not search["candidates"]:
+        return False
+    first = search["candidates"][0]
+    report["candidate_host"] = first["url"].split("/")[2]
+    try:
+        detail = await provider.detail(first["url"])  # the URL, not the bare ID, keeps the Tmall host
+    except ShopLensError as err:
+        report.update(detail_status=err.status, detail_reason=err.reason)
+        return False
+    report.update(
+        detail_status=detail["status"],
+        id_match=detail["item_id"] == first["item_id"],
+        verified=detail["verified"],
+        detail_host=detail["canonical_url"].split("/")[2],
+        has_title=bool(detail["title"]),
+        has_price=detail["price"] is not None,
+        has_shop=detail["shop"] is not None,
+        has_image=detail["image_url"] is not None,
+        variant_groups=len(detail["variants"] or []),
+        has_reviews=detail["reviews"] is not None,
+    )
+    try:
+        image, meta = await provider.screenshot(first["url"])
+    except ShopLensError as err:
+        report.update(screenshot_status=err.status, screenshot_reason=err.reason)
+        return False
+    # The image is checked in memory only; nothing is written to disk.
+    report.update(
+        screenshot_status=meta["status"],
+        screenshot_id_match=meta["item_id"] == first["item_id"],
+        screenshot_jpeg=image[:2] == b"\xff\xd8",
+        screenshot_bytes=len(image),
+    )
+    return bool(report["id_match"] and detail["verified"] and report["screenshot_id_match"]
+                and report["screenshot_jpeg"])
 
 
 def _report(report: dict, passed: bool) -> int:
@@ -114,19 +153,23 @@ def _report(report: dict, passed: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="shoplens-mcp", description="ShopLens MCP（淘寶唯讀商品查詢）")
     sub = parser.add_subparsers(dest="cmd")
-    sub.add_parser("serve", help="以 stdio 執行 MCP server（預設）")
+    p_serve = sub.add_parser("serve", help="以 stdio 執行 MCP server（預設）")
+    p_serve.add_argument("--interactive", action="store_true",
+                         help="同一工作階段人工登入：開啟有視窗的瀏覽器與登入分頁，不讀寫狀態檔（需要圖形介面）")
     sub.add_parser("login", help="開啟本機瀏覽器讓你人工登入淘寶，並儲存私有狀態檔")
     p_check = sub.add_parser("check-login", help="檢查本機登入狀態檔")
     p_check.add_argument("--verify", action="store_true", help="連線到淘寶做一次線上驗證")
-    p_smoke = sub.add_parser("smoke", help="（需連網，選用）搜尋→第一個候選的詳情驗證")
+    p_smoke = sub.add_parser("smoke", help="（需連網，選用）搜尋→第一個候選的詳情與截圖驗證")
     p_smoke.add_argument("--query", required=True)
     p_smoke.add_argument("--limit", type=int, default=5)
+    p_smoke.add_argument("--interactive", action="store_true", help="先在同一個有視窗的瀏覽器中人工登入")
+    p_smoke.add_argument("--login-timeout", type=float, default=900, help="等待交回（關閉登入分頁）的秒數")
     args = parser.parse_args(argv)
 
     if args.cmd in (None, "serve"):
         from .server import serve
 
-        serve()
+        serve(interactive=getattr(args, "interactive", False))
         return 0
     os.environ.setdefault("CAMOUCAT_TELEMETRY", "0")
     if args.cmd == "login":
@@ -134,6 +177,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "check-login":
         return asyncio.run(_check_login(args.verify))
     if args.cmd == "smoke":
-        return asyncio.run(_smoke(args.query, args.limit))
+        return asyncio.run(_smoke(args.query, args.limit, args.interactive, args.login_timeout))
     parser.print_help()
     return 2

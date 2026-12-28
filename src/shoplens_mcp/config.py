@@ -123,17 +123,24 @@ def state_permissions_loose(path: Path) -> bool:
 def save_state(path: Path, state: dict) -> int:
     """Atomically write the filtered state with owner-only permissions."""
     clean = filter_state(state)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        # Unwritable or missing directory, or a leftover temp file: nothing was written.
+        raise ShopLensError("save_failed", "state_dir_unwritable") from None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(clean, fh, ensure_ascii=False)
         os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise ShopLensError("save_failed", "state_write_failed") from None
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    os.chmod(path, 0o600)
     return len(clean["cookies"])
 
 
