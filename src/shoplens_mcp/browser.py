@@ -159,9 +159,11 @@ class BrowserSession:
             yield page
         finally:
             if page is not None:
-                self._open_pages -= 1
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(page.close(), 5)
+                try:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(page.close(), 5)
+                finally:
+                    self._open_pages -= 1  # only once closed, so a waiting login never overlaps it
             self._active -= 1
             self._sem.release()
             if self._active == 0:

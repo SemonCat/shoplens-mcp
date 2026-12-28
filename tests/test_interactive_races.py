@@ -354,3 +354,31 @@ async def test_redirect_with_unknown_frame_fails_closed():
     status = session.status()
     assert (status["auth"], status["reason"]) == ("unknown", "login_tab_left_allowlist")
     assert popup.closed and session.context.pages == [session._keeper] and verifier.pending == []
+
+
+async def test_tool_page_counts_as_open_until_its_close_finishes():
+    session = await ok_session()
+    closing = asyncio.Event()
+    done = asyncio.Event()
+
+    async def tool():
+        async with session.page() as page:
+            original = page.close
+
+            async def slow_close():
+                closing.set()
+                await asyncio.sleep(0.1)
+                await original()
+
+            page.close = slow_close
+        done.set()
+
+    task = asyncio.create_task(tool())
+    await closing.wait()
+    assert session._open_pages == 1  # still counted while the close is in progress
+    await session.begin_login(wait=False)
+    await asyncio.sleep(0.05)
+    assert session.login_page is None  # the login tab waits for the close to finish
+    await task
+    await asyncio.sleep(0.1)
+    assert session._open_pages == 0 and session.status()["login_tab_open"] is True

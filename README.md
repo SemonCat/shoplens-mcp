@@ -102,8 +102,8 @@ uv run shoplens-mcp smoke --interactive --query 保温杯           # 人工登�
 - **需要圖形介面**（X11／Wayland 的 `DISPLAY`／`WAYLAND_DISPLAY`），且 MCP client 啟動 server 的環境要能開視窗；沒有圖形介面時回報 `browser_unavailable`。工具執行時的分頁也會短暫出現在同一個視窗。
 - **登入只存在記憶體中的這個瀏覽器**：cookie 與 localStorage 屬於整個 context，所有分頁共用，不是每個分頁各自一份。server 重啟、瀏覽器關閉或當掉都會失去登入；不會自動存成狀態檔（也就不會儲存未經確認的狀態），需要重新人工登入。
 - 不會閒置關閉、不會因狀態檔改變而重啟、不會在中斷後自動重啟：瀏覽器中斷時所有工具回傳 `session_lost`，直到你呼叫 `start_login`（會開新的瀏覽器，舊登入不保留）。
-- 登入保護：啟動時以瀏覽器設定停用 WebAuthn／passkey，並在任何頁面載入前以**主世界**（page main world；Camoucat 預設把驅動端腳本放在隔離世界，互動模式因此以 `main_world_eval=True` 啟動並使用 `mw:` init script，MCP 沒有任何執行腳本的能力）的 init script 移除 `PublicKeyCredential`、讓 `navigator.credentials.*` 一律拒絕（主框架、iframe、彈出視窗都適用），所以無法用 passkey 或安全金鑰登入，請改用 QR code、密碼或簡訊。這個 init script 在同一 context 的工具頁面也會執行，頁面腳本可以察覺 WebAuthn 不存在。瀏覽器的密碼儲存也關閉。
-- 這個 context 中所有分頁（含登入分頁的彈出視窗）的主框架導覽只允許 https 的 `taobao.com`、`tmall.com`、`tmall.hk`、`alipay.com` 網域；其他導覽被攔截。瀏覽器自行跟隨的 HTTP 轉址無法事先攔截，發現時會關閉該分頁。
+- 登入保護：啟動時以瀏覽器設定停用 WebAuthn／passkey，並在任何頁面載入前以**主世界**（page main world；Camoucat 預設把驅動端腳本放在隔離世界，互動模式因此以 `main_world_eval=True` 啟動並使用 `mw:` init script，MCP 沒有任何執行腳本的能力）的 init script 移除 `PublicKeyCredential`、讓 `navigator.credentials.*` 一律拒絕（主框架、iframe、彈出視窗都適用），所以無法用 passkey 或安全金鑰登入，請改用 QR code、密碼或簡訊。這個 init script 在同一 context 的工具頁面也會執行，頁面腳本可以察覺 WebAuthn 不存在。相容政策：不論瀏覽器提供什麼，直接呼叫 `navigator.credentials.create/get/store/preventSilentAccess` 一律回傳以 `NotAllowedError` 拒絕的 Promise。Camoucat 在 WebAuthn 設定關閉時完全不提供 `navigator.credentials`，直接呼叫會丟出 TypeError；因此在安全（https）頁面上補上一個凍結、只會拒絕的替代物件。它沒有任何建構子，不讀取參數，不轉送、不檢查、不收集也不保存任何憑證，也不會重新啟用 WebAuthn；`PublicKeyCredential` 等介面仍是 `undefined`。非安全頁面維持瀏覽器原狀。瀏覽器的密碼儲存也關閉。
+- 這個 context 中所有分頁（含登入分頁的彈出視窗）的主框架導覽只允許 https 的 `taobao.com`、`tmall.com`、`tmall.hk`、`alipay.com` 網域；其他導覽被攔截。瀏覽器自行跟隨的 HTTP 轉址無法事先攔截，發現時會關閉該分頁；若無法判斷是哪個分頁，則關閉登入分頁與所有彈出視窗（保留空白分頁與工具頁面），並結束這次登入（不算交回）。
 - 沒有遠端控制端點（不開 CDP／WebSocket 伺服器），沒有任意網址或指令輸入；登入網址固定。
 - 每個 server 程序各有自己的瀏覽器與登入；同時執行兩個互動式 server 會開兩個視窗。
 

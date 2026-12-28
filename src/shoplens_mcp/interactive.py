@@ -61,15 +61,35 @@ LOGIN_SAFE_PREFS: dict[str, Any] = {
 MAIN_WORLD_PREFIX = "mw:"
 
 # Context init script: runs in the main world before page scripts in every page, popup and frame.
+#
+# Compatibility policy: every direct navigator.credentials.{create,get,store,preventSilentAccess}
+# call rejects with NotAllowedError, whatever the browser exposes. Where the browser
+# exposes a CredentialsContainer, its methods are replaced by the denial. Where the
+# disabled prefs remove navigator.credentials entirely (Camoucat), secure pages get a
+# frozen deny-only stand-in, so sites see the standard rejection instead of a TypeError.
+# The stand-in has no constructor, never reads its arguments and enables nothing.
 WEBAUTHN_OFF_JS = r"""
 (() => {
   const deny = () => Promise.reject(new DOMException('WebAuthn is disabled', 'NotAllowedError'));
-  try {
-    const c = navigator.credentials;
-    if (c) for (const k of ['create', 'get', 'store', 'preventSilentAccess']) {
+  const METHODS = ['create', 'get', 'store', 'preventSilentAccess'];
+  let c = null;
+  try { c = navigator.credentials; } catch (e) {}
+  if (c) {
+    for (const k of METHODS) {
       try { Object.defineProperty(c, k, { value: deny, configurable: false, writable: false }); } catch (e) {}
     }
-  } catch (e) {}
+  } else if (window.isSecureContext === true) {
+    const standIn = Object.freeze(Object.fromEntries(METHODS.map((k) => [k, deny])));
+    try {
+      Object.defineProperty(navigator, 'credentials', { value: standIn, configurable: false, enumerable: true,
+                                                         writable: false });
+    } catch (e) {
+      try {
+        Object.defineProperty(Object.getPrototypeOf(navigator), 'credentials',
+                              { get: () => standIn, configurable: false, enumerable: true });
+      } catch (e2) {}
+    }
+  }
   for (const k of ['PublicKeyCredential', 'AuthenticatorResponse', 'AuthenticatorAttestationResponse',
                    'AuthenticatorAssertionResponse']) {
     try { Object.defineProperty(window, k, { value: undefined, configurable: false, writable: false }); } catch (e) {}
