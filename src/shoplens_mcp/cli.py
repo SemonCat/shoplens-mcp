@@ -88,10 +88,11 @@ async def _smoke(query: str, limit: int, interactive: bool = False, login_timeou
     try:
         if interactive:
             status = await session.begin_login()
-            if status["auth"] == "login_in_progress":
+            if status["login_tab_open"]:
                 print("已開啟登入分頁。請在瀏覽器視窗中人工完成淘寶登入（含任何驗證），完成後關閉「登入分頁」"
                       "（保留其他分頁）以交回控制。", file=sys.stderr)
-                status = await session.wait_handback(login_timeout)
+            # Always wait: the tab may already be closed and its handback still being verified.
+            status = await session.wait_handback(login_timeout)
             report.update(auth=status["auth"], auth_reason=status["reason"])
             if status["auth"] != "logged_in":
                 return _report(report, False)

@@ -87,7 +87,7 @@ def provider() -> TaobaoProvider:
 
 async def _start_login_quietly() -> None:
     try:
-        await provider().session.begin_login()
+        await provider().session.begin_login(wait=False)
     except Exception as exc:  # recorded in the session state; nothing private is logged
         log.warning("interactive start failed (%s)", type(exc).__name__)
 
@@ -158,7 +158,7 @@ async def take_screenshot(
 
 async def start_login() -> CallToolResult:
     """互動模式：在同一個瀏覽器工作階段開啟（或帶到前景）唯一的淘寶登入分頁後立即回傳；瀏覽器中斷時會重新啟動。請使用者在視窗中人工登入（含任何驗證），完成後關閉登入分頁交回控制；期間其他工具回傳 login_in_progress。之後以 check_login 查看確認結果。"""
-    result = await _call(provider().session.begin_login)
+    result = await _call(provider().session.begin_login, False)  # returns at once; the tab opens in the background
     return _err(result) if isinstance(result, ShopLensError) else _ok(result)
 
 

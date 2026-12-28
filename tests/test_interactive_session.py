@@ -153,7 +153,7 @@ async def test_tools_refused_while_starting_and_while_login_tab_open():
     # Only the keeper tab and the login tab exist: no tool page was ever opened.
     assert len(session.context.pages) == 2 and session._open_pages == 0
     assert session.context.init_scripts and session.context.routes  # set up before any page
-    assert session.login_page.url == "https://login.taobao.com/"
+    assert session.login_page.url == "https://login.taobao.com/member/login.jhtml"
 
 
 async def test_handback_runs_protected_read_then_tools_work():

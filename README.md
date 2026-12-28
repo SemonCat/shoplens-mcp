@@ -88,10 +88,10 @@ uv run shoplens-mcp smoke --interactive --query 保温杯           # 人工登�
 
 流程：
 
-1. 啟動後 server 先完成 MCP 握手（不等瀏覽器），再於背景開啟有視窗的瀏覽器：一個空白分頁（讓瀏覽器在登入分頁關閉後繼續存在），以及**唯一一個**登入分頁。
+1. 啟動後 server 先完成 MCP 握手（不等瀏覽器），再於背景開啟有視窗的瀏覽器：一個空白分頁（讓瀏覽器在登入分頁關閉後繼續存在），以及**唯一一個**登入分頁（固定為 `https://login.taobao.com/member/login.jhtml`）。
 2. 你在視窗中人工登入（含任何驗證；本工具不會代為處理）。這段期間所有工具立即回傳 `login_in_progress`，不會開啟或讀取任何頁面。人工互動不經過 stdin（stdin 是 MCP 協定通道）。
-3. **關閉登入分頁**（保留空白分頁）即交回控制。server 接著做一次受保護的讀取：以固定關鍵字搜尋，只有實際載入商品卡片且畫面最上層沒有登入彈窗，才回報 `auth: "logged_in"`。
-4. 之後以 `check_login` 查看狀態；`check_login(verify=true)` 會再做一次確認。登入過期（工具遇到登入要求）時狀態變成 `expired`，呼叫 `start_login` 在同一個瀏覽器 context 重試；重複呼叫只會把現有的登入分頁帶到前景，不會開第二個。若還有工具頁面在執行，會先等它們結束才開登入分頁。
+3. **關閉登入分頁**（保留空白分頁）即交回控制。登入流程留下的彈出視窗會先被關閉；確認完成前工具仍回傳 `login_in_progress`（`reason: "verifying"`），只有確認本身可以讀取頁面。被導覽防護關閉或當掉的登入分頁不算交回，狀態為 `unknown`（`reason` 為 `login_tab_left_allowlist` 或 `login_tab_crashed`），需要重新 `start_login`。server 接著做一次受保護的讀取：以固定關鍵字搜尋，只有實際載入商品卡片且畫面最上層沒有登入彈窗，才回報 `auth: "logged_in"`。
+4. 之後以 `check_login` 查看狀態；`check_login(verify=true)` 會再做一次確認。登入過期（工具遇到登入要求）時狀態變成 `expired`，呼叫 `start_login` 在同一個瀏覽器 context 重試。`start_login` 立即回傳，登入分頁在背景開啟；重複呼叫只會把現有的登入分頁帶到前景，不會開第二個。若還有工具頁面在執行，會先等它們結束才開登入分頁。工具失敗時不會自動開始登入。每次登入有自己的世代編號：較早的確認結果、分頁事件或中斷後的結果都不會改寫新一次登入的狀態。
 
 `check_login` 在互動模式回傳 `auth`：`starting`、`login_in_progress`、`verifying`、`logged_in`、`login_required`、`expired`、`challenge`、`unknown`、`session_lost`、`browser_unavailable`、`stopped`。`logged_in` 只是**當下**的確認，不保證之後不會過期。
 
@@ -100,7 +100,7 @@ uv run shoplens-mcp smoke --interactive --query 保温杯           # 人工登�
 - **需要圖形介面**（X11／Wayland 的 `DISPLAY`／`WAYLAND_DISPLAY`），且 MCP client 啟動 server 的環境要能開視窗；沒有圖形介面時回報 `browser_unavailable`。工具執行時的分頁也會短暫出現在同一個視窗。
 - **登入只存在記憶體中的這個瀏覽器**：cookie 與 localStorage 屬於整個 context，所有分頁共用，不是每個分頁各自一份。server 重啟、瀏覽器關閉或當掉都會失去登入；不會自動存成狀態檔（也就不會儲存未經確認的狀態），需要重新人工登入。
 - 不會閒置關閉、不會因狀態檔改變而重啟、不會在中斷後自動重啟：瀏覽器中斷時所有工具回傳 `session_lost`，直到你呼叫 `start_login`（會開新的瀏覽器，舊登入不保留）。
-- 登入保護：啟動時以瀏覽器設定停用 WebAuthn／passkey，並在任何頁面載入前以 init script 移除 `PublicKeyCredential`、讓 `navigator.credentials.*` 一律拒絕（主框架、iframe、彈出視窗都適用），所以無法用 passkey 或安全金鑰登入，請改用 QR code、密碼或簡訊。瀏覽器的密碼儲存也關閉。
+- 登入保護：啟動時以瀏覽器設定停用 WebAuthn／passkey，並在任何頁面載入前以 init script 移除 `PublicKeyCredential`、讓 `navigator.credentials.*` 一律拒絕（主框架、iframe、彈出視窗都適用），所以無法用 passkey 或安全金鑰登入，請改用 QR code、密碼或簡訊。這個 init script 在同一 context 的工具頁面也會執行，頁面腳本可以察覺 WebAuthn 不存在。瀏覽器的密碼儲存也關閉。
 - 這個 context 中所有分頁（含登入分頁的彈出視窗）的主框架導覽只允許 https 的 `taobao.com`、`tmall.com`、`tmall.hk`、`alipay.com` 網域；其他導覽被攔截。瀏覽器自行跟隨的 HTTP 轉址無法事先攔截，發現時會關閉該分頁。
 - 沒有遠端控制端點（不開 CDP／WebSocket 伺服器），沒有任意網址或指令輸入；登入網址固定。
 - 每個 server 程序各有自己的瀏覽器與登入；同時執行兩個互動式 server 會開兩個視窗。

@@ -6,22 +6,30 @@ the login lives only in this browser process.
 
 Lifecycle (see README "互動式同一工作階段登入"):
 
-* ``begin_login()`` launches the headed browser if needed (plus a blank keeper
-  tab so the browser outlives the login tab) and opens exactly one login tab.
-  While the browser starts or the login tab is open, tools are refused with
-  ``login_in_progress`` and never touch a page.
-* Handback is intentional: the human closes the login tab (or the caller
-  calls ``handback()``). The session then runs a protected read (a search that
-  must show product cards with no login modal on top) and reports the result.
-* No idle teardown, no state-file relaunch, no automatic relaunch: if the
-  browser disconnects, every call fails with ``session_lost`` until an explicit
-  ``begin_login()`` starts a new browser.
+* ``begin_login()`` starts a new login *generation*: it launches the headed
+  browser if needed (plus a blank keeper tab so the browser outlives the login
+  tab) and opens exactly one login tab, in a task of its own, so cancelling a
+  caller never cancels the opening and ``begin_login(wait=False)`` returns at once.
+* From then until the handback has been verified, tools are refused with
+  ``login_in_progress`` and never touch a page. Only the verifier's own read,
+  holding a permit for the current generation, passes the gate.
+* Handback is intentional: the human closes the login tab (or the caller calls
+  ``handback()``). Leftover popups are closed, then a protected read (a search
+  that must show product cards with no login modal on top) decides the state.
+  A login tab closed by the navigation guard or by a crash is not a handback.
+* Every verification result, handback signal and tab callback carries its
+  generation; anything from an older generation (an earlier login, a session
+  that disconnected or was closed) is discarded.
+* No idle teardown, no state-file relaunch, no automatic relaunch or login: if
+  the browser disconnects, every call fails with ``session_lost`` until an
+  explicit ``begin_login()``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import logging
 import time
@@ -35,7 +43,7 @@ from .taobao import is_login_nav_allowed
 
 log = logging.getLogger("shoplens_mcp")
 
-LOGIN_URL = "https://login.taobao.com/"
+LOGIN_URL = "https://login.taobao.com/member/login.jhtml"
 
 # Applied at launch, before any page exists.
 LOGIN_SAFE_PREFS: dict[str, Any] = {
@@ -65,15 +73,19 @@ WEBAUTHN_OFF_JS = r"""
 })();
 """
 
-# Tools are refused in these states without touching any page.
+# Tools are refused in these states without touching any page ("verifying" admits the verifier only).
 _BLOCKING = {"stopped", "starting", "login_in_progress", "session_lost", "browser_unavailable"}
 _VERIFIED = {"logged_in", "login_required", "expired", "challenge", "unknown"}
+
+# Set only around the verifier call: (session id, generation) that may pass the "verifying" gate.
+_VERIFY_PERMIT: contextvars.ContextVar[tuple[int, int] | None] = contextvars.ContextVar(
+    "shoplens_verify_permit", default=None)
 
 MESSAGES = {
     "stopped": "互動式工作階段尚未啟動。請呼叫 start_login。",
     "starting": "正在啟動瀏覽器與登入分頁。",
     "login_in_progress": "請在瀏覽器的登入分頁完成登入，完成後關閉登入分頁以交回控制。",
-    "verifying": "登入分頁已關閉，正在以受保護的搜尋頁確認登入。",
+    "verifying": "登入分頁已關閉，正在以受保護的搜尋頁確認登入；確認完成前工具不會執行。",
     "logged_in": "已確認：同一工作階段的搜尋頁載入了商品卡片，且沒有登入彈窗。這是當下的確認，不保證之後不會過期。",
     "login_required": "確認結果：仍需要登入。請呼叫 start_login 在同一工作階段重試。",
     "expired": "先前已確認登入，但之後的請求被要求登入（可能已過期）。請呼叫 start_login 在同一工作階段重試。",
@@ -110,8 +122,13 @@ class InteractiveSession(BrowserSession):
         self._state = "stopped"
         self._reason: str | None = None
         self._verified_at: float | None = None
+        self._gen = 0
         self._login_page: Any = None
+        self._login_end: str | None = None  # set when the login tab is closed by the guard or a crash
         self._keeper: Any = None
+        self._tool_pages: set[Any] = set()
+        self._opener: asyncio.Task | None = None
+        self._opener_gen = -1
         self._login_lock = asyncio.Lock()
         self._handback = asyncio.Event()
         self._handback.set()
@@ -151,52 +168,36 @@ class InteractiveSession(BrowserSession):
             "message": MESSAGES[st],
         }
 
-    async def begin_login(self) -> dict:
-        """Open the one login tab (launching the browser if needed) and return at once.
+    async def begin_login(self, wait: bool = True) -> dict:
+        """Start a login (or bring the open login tab to the front) and return its status.
 
-        Repeated or concurrent calls while a login tab is open only bring it to
-        the front. Tool pages still open are allowed to finish first.
+        The tab is opened by a task of its own; ``wait`` only decides whether this
+        call waits for it. Calls while a login is starting join it; tool pages
+        still open are allowed to finish before the login tab appears.
         """
         async with self._login_lock:
             if self._login_open():
                 with contextlib.suppress(Exception):
                     await self._login_page.bring_to_front()
                 return self.status()
-            async with self._lock:
+            opener = self._opener
+            if opener is None or opener.done() or self._opener_gen != self._gen:
                 fresh = not self._alive()
-                self._set("starting" if fresh else "login_in_progress", None)
-                self._handback.clear()
-            await self._drain()
-            try:
-                async with self._lock:
-                    if fresh:
-                        await self._teardown_locked()
-                        await self._launch()
-                        self._keeper = await self._context.new_page()
-                    login = await self._context.new_page()
-                    self._login_page = login
-                    self._set("login_in_progress", None)
-                    login.on("close", lambda _p, page=login: self._login_closed(page))
-            except ShopLensError as err:
-                self._fail_start("browser_unavailable" if err.status == "browser_unavailable" else "session_lost",
-                                 err.reason)
-                return self.status()
-            except Exception as exc:
-                log.warning("interactive login setup failed (%s)", type(exc).__name__)
-                self._fail_start("session_lost", "login_setup_failed")
-                return self.status()
-        with contextlib.suppress(Exception):
-            # A failed load leaves the tab open; the human can reload it.
-            await login.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=self.settings.nav_timeout_s * 1000)
-        with contextlib.suppress(Exception):
-            await login.bring_to_front()
+                self._new_generation("starting" if fresh else "login_in_progress")
+                self._opener_gen = self._gen
+                opener = self._opener = self._spawn(self._open_login(self._gen, fresh))
+        if wait:
+            # shield: cancelling this caller must not cancel the login it joined.
+            with contextlib.suppress(Exception):
+                await asyncio.shield(opener)
         return self.status()
 
     async def wait_handback(self, timeout: float | None = None) -> dict:
-        """Wait until the login tab is closed and the protected read has finished."""
-        if not self._handback.is_set():
+        """Wait until this login has been handed back and verified (or has ended otherwise)."""
+        event = self._handback
+        if not event.is_set():
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._handback.wait(), timeout)
+                await asyncio.wait_for(event.wait(), timeout)
         return self.status()
 
     async def handback(self, timeout: float | None = None) -> dict:
@@ -208,19 +209,21 @@ class InteractiveSession(BrowserSession):
         return await self.wait_handback(timeout)
 
     async def verify(self) -> dict:
-        """Repeat the protected read now (refused while starting, logging in or lost)."""
+        """Repeat the protected read now (refused while starting, logging in, verifying or lost)."""
         if self._state not in _BLOCKING and self._state != "verifying":
-            await self._run_verify()
+            await self._run_verify(self._gen)
         return self.status()
 
     async def close(self) -> None:
         self._closing = True
+        self._gen += 1  # everything still running belongs to a finished generation
         try:
             tasks = list(self._tasks)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self._login_page = self._keeper = None
+            self._tool_pages.clear()
             await super().close()
         finally:
             self._set("stopped", "session_closed")
@@ -243,6 +246,13 @@ class InteractiveSession(BrowserSession):
             raise ShopLensError("session_lost", "browser_disconnected")
         return self._context  # never relaunched implicitly
 
+    async def _open_page(self) -> Any:
+        page = await super()._open_page()
+        self._tool_pages.add(page)
+        with contextlib.suppress(Exception):
+            page.on("close", lambda _p: self._tool_pages.discard(page))
+        return page
+
     async def _setup_context(self, browser: Any, context: Any) -> None:
         await context.add_init_script(script=WEBAUTHN_OFF_JS)
         # Registered after any test hook, so it runs first and falls back to it.
@@ -254,7 +264,7 @@ class InteractiveSession(BrowserSession):
         if err.status == "login_required" and self._state == "logged_in":
             self._set("expired", "tool_saw_login_required")
         if err.status not in ("session_lost", "login_in_progress") and self._browser is not None and not self._alive():
-            self._lose("browser_disconnected")
+            self._on_disconnect()
             return ShopLensError("session_lost", "browser_disconnected")
         return err
 
@@ -263,15 +273,23 @@ class InteractiveSession(BrowserSession):
     def _set(self, state: str, reason: str | None) -> None:
         self._state, self._reason = state, reason
 
+    def _new_generation(self, state: str) -> None:
+        self._gen += 1
+        self._handback.set()  # wake waiters of the previous generation; they see the new status
+        self._handback = asyncio.Event()
+        self._login_end = None
+        self._set(state, None)
+
+    def _end_login(self, state: str, reason: str | None) -> None:
+        """This generation's login is over without a (successful) protected read."""
+        self._set(state, reason)
+        self._login_page = None
+        self._handback.set()
+
     def _lose(self, reason: str) -> None:
         if not self._closing:
             self._set("session_lost", reason)
             self._verified_at = None
-
-    def _fail_start(self, state: str, reason: str) -> None:
-        self._set(state, reason)
-        self._login_page = None
-        self._handback.set()
 
     def _alive(self) -> bool:
         return self._context is not None and self._browser is not None and self._browser.is_connected()
@@ -291,6 +309,8 @@ class InteractiveSession(BrowserSession):
             raise ShopLensError("login_in_progress", "session_starting")
         if st == "login_in_progress":
             raise ShopLensError("login_in_progress", "login_tab_open")
+        if st == "verifying" and _VERIFY_PERMIT.get() != (id(self), self._gen):
+            raise ShopLensError("login_in_progress", "verifying")
         if st == "browser_unavailable":
             raise ShopLensError("browser_unavailable", self._reason or "launch_failed")
         if st in ("stopped", "session_lost"):
@@ -302,42 +322,116 @@ class InteractiveSession(BrowserSession):
         while self._open_pages and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
 
-    def _spawn(self, coro: Any) -> None:
-        task = asyncio.get_running_loop().create_task(coro)
+    def _spawn(self, coro: Any) -> asyncio.Task:
+        task = asyncio.get_running_loop().create_task(coro, context=contextvars.Context())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
-    def _login_closed(self, page: Any) -> None:
-        if page is not self._login_page:
+    async def _open_login(self, gen: int, fresh: bool) -> None:
+        login = None
+        try:
+            await self._drain()
+            async with self._lock:
+                if gen != self._gen:
+                    return
+                if fresh:
+                    await self._teardown_locked()
+                    await self._launch()
+                    self._keeper = await self._context.new_page()
+                login = await self._context.new_page()
+                if gen != self._gen:
+                    await _quiet_close(login)
+                    return
+                self._login_page = login
+                self._set("login_in_progress", None)
+                login.on("close", lambda _p, page=login, g=gen: self._login_closed(page, g))
+                login.on("crash", lambda _p, page=login, g=gen: self._login_crashed(page, g))
+        except ShopLensError as err:
+            if gen == self._gen:
+                self._end_login("browser_unavailable" if err.status == "browser_unavailable" else "session_lost",
+                                err.reason)
+            return
+        except BaseException as exc:
+            if gen == self._gen and not self._closing:
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                if login is not None:
+                    await _quiet_close(login)
+                self._end_login("unknown" if self._alive() else "session_lost",
+                                "login_start_cancelled" if cancelled else "login_setup_failed")
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            log.warning("interactive login setup failed (%s)", type(exc).__name__)
+            return
+        with contextlib.suppress(Exception):
+            # A failed load leaves the tab open; the human can reload it.
+            await login.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=self.settings.nav_timeout_s * 1000)
+        with contextlib.suppress(Exception):
+            await login.bring_to_front()
+
+    def _login_crashed(self, page: Any, gen: int) -> None:
+        if gen == self._gen and page is self._login_page:
+            self._login_end = "login_tab_crashed"
+            self._spawn(_quiet_close(page))
+
+    def _login_closed(self, page: Any, gen: int) -> None:
+        if gen != self._gen or page is not self._login_page or self._closing:
             return
         self._login_page = None
-        if not self._closing:
-            self._spawn(self._after_handback())
+        if self._login_end is not None:
+            # Closed by the navigation guard or after a crash: not the human handing back.
+            self._end_login("unknown", self._login_end)
+            self._spawn(self._close_extra_pages())
+            return
+        self._set("verifying", None)  # tools stay gated from this instant
+        self._spawn(self._after_handback(gen))
 
-    async def _after_handback(self) -> None:
+    async def _close_extra_pages(self) -> None:
+        # Popups or tabs left over from the login flow must not keep running while tools do.
+        context = self._context
+        for page in list(context.pages) if context is not None else []:
+            if page is not self._keeper and page not in self._tool_pages:
+                await _quiet_close(page)
+
+    async def _after_handback(self, gen: int) -> None:
         try:
             if not self._alive():
-                self._lose("browser_disconnected")
+                self._on_disconnect()
                 return
-            await self._run_verify()
+            await self._close_extra_pages()
+            if gen == self._gen:
+                await self._run_verify(gen)
         finally:
-            self._handback.set()
+            if gen == self._gen:
+                self._handback.set()
 
-    async def _run_verify(self) -> None:
+    async def _run_verify(self, gen: int) -> None:
+        previous = (self._state, self._reason)
         self._set("verifying", None)
         if self._verifier is None:
             self._set("unknown", "no_verifier")
             return
+        token = _VERIFY_PERMIT.set((id(self), gen))
         try:
             result = await self._verifier()
         except ShopLensError as err:
-            if err.status == "session_lost":
-                self._lose(err.reason)
-            else:
-                self._set("unknown", f"verify_{err.status}")
-                self._verified_at = time.time()
+            if gen == self._gen and self._state == "verifying":
+                if err.status == "session_lost":
+                    self._lose(err.reason)
+                else:
+                    self._set("unknown", f"verify_{err.status}")
+                    self._verified_at = time.time()
             return
-        live = result.get("live_status")
+        except BaseException:
+            # Cancelled (e.g. the client dropped check_login): never leave "verifying" behind.
+            if gen == self._gen and self._state == "verifying":
+                self._set(*previous)
+            raise
+        finally:
+            _VERIFY_PERMIT.reset(token)
+        if gen != self._gen or self._state != "verifying":
+            return  # stale: a new login, a disconnect or a close happened meanwhile
+        live = result.get("live_status") if isinstance(result, dict) else None
         state = {"ok": "logged_in", "login_required": "login_required", "challenge": "challenge"}.get(live, "unknown")
         self._set(state, None if state == "logged_in" else f"verify_{live}")
         self._verified_at = time.time()
@@ -345,6 +439,7 @@ class InteractiveSession(BrowserSession):
     def _on_disconnect(self) -> None:
         if self._closing:
             return
+        self._gen += 1  # results of anything still running are void
         self._lose("browser_disconnected")
         self._login_page = None
         self._handback.set()
@@ -380,6 +475,8 @@ class InteractiveSession(BrowserSession):
         except Exception:
             return
         self.blocked_navigations += 1
+        if page is self._login_page:
+            self._login_end = "login_tab_left_allowlist"
         self._spawn(_quiet_close(page))
 
 

@@ -61,7 +61,7 @@ async def offline_hook(context):
             return
         authed = any(c["name"] == "synthetic_auth" for c in await context.cookies("https://s.taobao.com"))
         body = None
-        if (host, path) == ("login.taobao.com", "/"):
+        if (host, path) == ("login.taobao.com", "/member/login.jhtml"):
             body = LOGIN_PAGE
         elif (host, path) == ("login.taobao.com", "/frame"):
             body = FRAME_PAGE
@@ -147,9 +147,14 @@ async def test_login_then_tools_in_the_same_context(session):
     assert session.blocked_navigations >= blocked + 2
     assert "evil.example" not in SEEN and "evil.example" not in RESPONDED
 
+    assert login.url == "https://login.taobao.com/member/login.jhtml"
+    async with login.expect_popup() as info:  # a popup still open at handback
+        await login.click("#pop2")
+    await (await info.value).wait_for_load_state("domcontentloaded")
     await human_login(login)
     status = await session.wait_handback(60)
     assert status["auth"] == "logged_in" and status["logged_in"] is True and status["verified_live"] is True
+    assert session.context.pages == [session._keeper]  # leftover login popups were closed
 
     search = await provider.search("合成卡片", 5)
     first, second = search["candidates"]
