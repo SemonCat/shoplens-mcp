@@ -44,7 +44,10 @@ INTERACTIVE_INSTRUCTIONS = (
 )
 RESIDENT_INSTRUCTIONS = (
     "常駐模式：瀏覽器由本機常駐程序持有，client 斷線不會關閉它，也不會自動開啟登入。"
-    "先以 check_login(verify=true) 確認（搜尋→同一商品詳情頁），需要登入時才呼叫 start_login。"
+    "連線後先呼叫 check_login()（不帶參數，不連網）讀取目前狀態；只有在 auth 為 unverified、expired、"
+    "unknown 或其他不確定的狀態，或使用者明確要求時，才呼叫 check_login(verify=true)"
+    "（會連網做一次「搜尋→同一商品詳情頁」驗證，每次都重新驗證、不使用快取）。"
+    "不要每次重新連線都驗證。需要登入時才呼叫 start_login。"
 )
 
 
@@ -123,9 +126,9 @@ mcp = FastMCP("shoplens", instructions=INSTRUCTIONS, lifespan=_lifespan, log_lev
 
 @mcp.tool(annotations=_annotations("檢查淘寶登入狀態"))
 async def check_login(
-    verify: Annotated[bool, Field(description="true 時以固定的中性搜尋線上驗證；預設只檢查本機狀態檔")] = False,
+    verify: Annotated[bool, Field(description="true 時連網做一次嚴格驗證（搜尋→同一商品詳情頁），每次都重新驗證、不用快取；預設 false 不連網，只讀目前狀態")] = False,
 ) -> CallToolResult:
-    """檢查淘寶登入狀態（不回傳帳號、cookie 名稱或值）。一般模式檢查本機狀態檔，登入請在終端機執行 `shoplens-mcp login`；互動模式回報同一瀏覽器工作階段的登入確認狀態（auth）。"""
+    """檢查淘寶登入狀態（不回傳帳號、cookie 名稱或值）。一般模式檢查本機狀態檔，登入請在終端機執行 `shoplens-mcp login`；互動／常駐模式回報同一瀏覽器工作階段的登入確認狀態（auth）。先不帶參數讀取；只有狀態不確定或需要時才用 verify=true。"""
     result = await _call(provider().check_login, verify is True)
     return _err(result) if isinstance(result, ShopLensError) else _ok(result)
 

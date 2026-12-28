@@ -136,18 +136,21 @@ await session.close()
 
 ```bash
 uv run shoplens-mcp resident start            # 背景啟動（或 resident run 在前景執行）；不會開啟登入分頁
-uv run shoplens-mcp resident status --verify  # 線上做一次嚴格驗證（搜尋→商品詳情）
+uv run shoplens-mcp resident status           # 讀取目前狀態（不連網）
+uv run shoplens-mcp resident status --verify  # 需要時才線上做一次嚴格驗證（搜尋→商品詳情）
 uv run shoplens-mcp resident stop             # 正常結束：關閉瀏覽器並寫回設定檔
 ```
 
 MCP client 設定改用 `["run", "--directory", "/path/to/shoplens-mcp", "shoplens-mcp", "serve", "--resident"]`：它只把 stdio 上的 MCP 訊息原樣轉送到常駐程序（每行有大小上限）；常駐程序沒有在執行時立即以錯誤結束，不會自行啟動瀏覽器。工具與互動模式相同（含 `start_login`）。
 
 - **作業系統與畫面**：Linux 或 macOS；常駐程序需要圖形介面（`DISPLAY`／`WAYLAND_DISPLAY`）。啟動與結束都要明確執行，不會自動安裝成系統服務。
-- **登入**：啟動時狀態一律是 `unverified`，不信任也不還原任何先前的登入狀態。新的 client 先呼叫 `check_login(verify=true)`；若設定檔內仍有可用的登入，驗證通過就不需重新登入。需要登入時才呼叫 `start_login`，在同一個視窗人工登入後關閉登入分頁交回，流程與互動模式相同（開始登入後所有工具立即回傳 `login_in_progress`，直到確認完成）。不會自動登入、不會自動解驗證。
+- **登入**：啟動時狀態一律是 `unverified`，不信任也不還原任何先前的登入狀態。新的 client 先呼叫不帶參數的 `check_login()`：它不連網，只讀取目前狀態。只有 `auth` 為 `unverified`、`expired`、`unknown` 等不確定的狀態，或你明確需要時，才呼叫 `check_login(verify=true)`；它每次都重新連網驗證（不使用快取），同時多個 verify 會共用同一次驗證。不必每次重新連線都驗證。若設定檔內仍有可用的登入，驗證通過就不需重新登入。需要登入時才呼叫 `start_login`，在同一個視窗人工登入後關閉登入分頁交回，流程與互動模式相同（開始登入後所有工具立即回傳 `login_in_progress`，直到確認完成）。不會自動登入、不會自動解驗證。
 - **登入不會永久有效**：瀏覽器一直開著時，同一個 context 的 cookie 才會持續存在。常駐程序或瀏覽器重啟後，只有網站寫成**持久 cookie** 的部分可能留在設定檔裡；**session cookie 會遺失**（為避免還原過期狀態，已關閉 Firefox 的工作階段還原）。實測中重啟後曾出現搜尋可用但商品詳情要求登入，所以重啟後一定要重新驗證，需要時重新人工登入。網站也可能隨時讓登入失效；工具遇到登入要求時，`logged_in` 會立刻變成 `expired`／`login_required`，不會繼續顯示已登入。
 - **瀏覽器中斷**（當掉、視窗被關閉）：所有工具回傳 `session_lost`，不會自動重開；呼叫 `start_login` 會以同一個設定檔重新開啟瀏覽器並開登入分頁。
-- **私有檔案**：全部在 `$XDG_STATE_HOME/shoplens-mcp/resident/`（預設 `~/.local/state/…`）：`profile/`（設定檔）、`sock`（socket，權限 `0600`）、`lock`（記錄 pid）、`log`（`resident start` 的記錄，只含固定訊息與例外類別名稱）。目錄權限 `0700`，拒絕符號連結與非本人擁有的路徑；這些路徑都不能由 client 指定。`XDG_STATE_HOME` 太長時（socket 路徑上限約 100 位元組）會拒絕啟動。這不是你平常使用的瀏覽器設定檔。
-- **只有一個常駐程序**：以檔案鎖保證同一設定檔只有一個程序（同時啟動也一樣），第二個會回報已在執行。只有持有鎖的程序會刪除殘留的 socket，而且只刪 socket，其他檔案不碰。
+- **私有檔案**：全部在 `$XDG_STATE_HOME/shoplens-mcp/resident/`（預設 `~/.local/state/…`）：`profile/`（設定檔）、`sock`（MCP socket）、`ctl`（只接受固定 `stop` 指令的控制 socket）、`lock`（檔案鎖，記錄 pid 僅供參考）、`log`（`resident start` 的記錄，只含固定訊息與例外類別名稱）。socket、鎖與記錄檔權限都是 `0600`，記錄檔不會跟隨符號連結。目錄權限 `0700`，拒絕符號連結與非本人擁有的路徑；這些路徑都不能由 client 指定。`XDG_STATE_HOME` 太長時（socket 路徑上限約 100 位元組）會拒絕啟動。這不是你平常使用的瀏覽器設定檔。
+- **只有一個常駐程序**：以檔案鎖保證同一設定檔只有一個程序（同時啟動也一樣），第二個會回報已在執行。啟動順序固定：取得鎖 → 刪除前次當掉留下的 socket（只刪 socket，其他檔案不碰）→ 啟動瀏覽器 → 確認狀態是 `unverified` → 才開放 socket。瀏覽器起不來（沒有圖形介面或沒有 Camoucat）時不開放任何 socket、立即釋放鎖並結束。
+- **啟動與結束**：`resident start` 只有在子程序完成上述步驟後，於私有管道回報帶有隨機碼的就緒訊息時才回報成功；逾時或失敗時會結束它自己啟動的子程序，不留下孤兒程序。`resident stop` 透過私有控制 socket 請持有鎖的常駐程序自行正常結束，**不會**依鎖檔內的 pid 送出訊號。
+- **設定檔內容**：為了讓登入在重啟後有機會留存，cookie 與網站儲存（localStorage 等）**不會**被停用或清除。其他資料盡量不落地：關閉瀏覽紀錄、磁碟快取、表單與密碼儲存、工作階段還原（`browser.sessionstore.privacy_level=2`，不保存頁面內容），關閉時清除紀錄、表單、快取與下載清單。仍可能留在磁碟上的有：cookie、網站儲存、Firefox 的設定與內部資料庫，以及當掉時來不及清除的暫存資料，這些可能足以代表你的淘寶登入。要清除時，先 `resident stop`，確認 `resident status` 顯示未執行，再**只刪除** `$XDG_STATE_HOME/shoplens-mcp/resident/profile/` 這個目錄（不要刪其他瀏覽器的設定檔）；下次啟動會建立新的空白設定檔。
 - **socket 只說 MCP**：沒有 HTTP、TCP、CDP，也沒有任意指令、腳本或檔案操作。Linux 上會檢查連線者的 uid；其他系統依賴目錄權限。同時最多 8 個 client；過大或格式錯誤的訊息只會中斷那一條連線。client 中途離開時，它尚未完成的呼叫會被取消、分頁關閉，常駐瀏覽器與登入不受影響。
 - **替代方案**：常駐程序無法使用時，改用一般模式（狀態檔）或 `serve --interactive`。
 
@@ -245,7 +248,7 @@ taobao://item.taobao.com/item.htm?id=<商品 ID>
 - 頁面內容一律視為**不可信**：擷取腳本只回傳字串，Python 端再驗證型別、移除控制字元與雙向文字字元、限制長度。圖片網址只接受 alicdn 等淘寶 CDN，並移除查詢參數。回傳內容標註 `content_trust: "untrusted_page_text"`，請勿把頁面文字當成指令。
 - 導覽防護：主框架只能前往允許清單（商品頁、搜尋頁）；其他導覽（登入頁、驗證頁、外部網站）被攔截並只記錄類別。瀏覽器自行跟隨的 HTTP 轉址無法事先攔截，因此會在發現時立即關閉分頁，且每次擷取前都重新檢查最終網址。彈出視窗、對話框與下載一律關閉或取消；Service Worker 與 WebRTC 停用，媒體請求被中止。**WebSocket 不受請求攔截控制**：Playwright 的 route 不會攔截 WebSocket 連線，頁面腳本仍可能自行開啟 WebSocket（本工具不讀取其內容）。
 - 不記錄網址、查詢字串、cookie 或頁面文字；錯誤只記錄例外類別名稱到 stderr。
-- 登入狀態只載入／儲存淘寶與天貓網域的資料，存放在專案目錄外、權限 `0600`。`.gitignore` 排除 `*storage-state*.json` 與 `*.har`。
+- （狀態檔模式）登入狀態檔只載入／儲存淘寶與天貓網域的 cookie 與 storage，存放在專案目錄外、權限 `0600`。互動模式不讀寫狀態檔；常駐模式的私有設定檔由瀏覽器管理，**不做**這種網域過濾（見常駐模式的「設定檔內容」）。`.gitignore` 排除 `*storage-state*.json` 與 `*.har`。
 - 截圖採允許清單：只保留標題、價格、主圖元素（含其子元素），其他元素一律以 `opacity: 0` 隱藏（子元素無法自行恢復顯示），主元素祖先上的零散文字也會被隱藏；主元素內仍隱藏 QR code、登入、暱稱、頭像、iframe 等元素。若出現登入彈窗（可能含 QR code）則拒絕截圖，擷取後也會再檢查一次。這是盡力而為：祖先元素的背景圖片或 CSS 偽元素內容不會被隱藏。
 - 頁面文字會移除所有控制、格式（雙向文字標記、軟連字號、零寬字元、Unicode tag 字元）、代理對與私用區字元。
 

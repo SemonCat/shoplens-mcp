@@ -154,6 +154,8 @@ class InteractiveSession(BrowserSession):
         self._reason: str | None = None
         self._verified_at: float | None = None
         self._verification: dict | None = None  # search/detail outcome of the last verdict
+        self._verify_task: asyncio.Future | None = None  # the explicit verify() in flight, if any
+        self._verify_gen = -1
         self._gen = 0
         self._login_page: Any = None
         self._login_end: str | None = None  # set when the login tab is closed by the guard or a crash
@@ -196,7 +198,8 @@ class InteractiveSession(BrowserSession):
             "verified_live": verified,
             "verified_age_s": int(time.time() - self._verified_at) if verified else None,
             "login_tab_open": self._login_open(),
-            "verification": dict(self._verification) if verified and self._verification else None,
+            # The last check's steps, also when it read no verdict (then verified_live is false).
+            "verification": dict(self._verification) if st in _VERIFIED and self._verification else None,
             "reason": self._reason,
             "message": MESSAGES[st],
         }
@@ -242,9 +245,27 @@ class InteractiveSession(BrowserSession):
         return await self.wait_handback(timeout)
 
     async def verify(self) -> dict:
-        """Repeat the protected read now (refused while starting, logging in, verifying or lost)."""
+        """Repeat the protected read now: an explicit refresh, never served from a cache.
+
+        Refused while starting, logging in or lost. Concurrent calls share the one check in
+        flight (single flight) instead of each sending their own traffic.
+        """
+        running = self._verify_task
+        if running is not None and not running.done() and self._verify_gen == self._gen:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(running)
+            return self.status()
         if self._state not in _BLOCKING and self._state != "verifying":
-            await self._run_verify(self._gen)
+            task = self._verify_task = asyncio.ensure_future(self._run_verify(self._gen))
+            self._verify_gen = self._gen
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()  # the caller left: _run_verify restores the previous state
+                    with contextlib.suppress(BaseException):
+                        await task
+                raise
         return self.status()
 
     async def close(self) -> None:
@@ -502,7 +523,9 @@ class InteractiveSession(BrowserSession):
         reason = f"verify_{step}_{live}" if step else f"verify_{live}"
         self._set(state, None if state == "logged_in" else reason)
         self._verification = {k: result.get(k) for k in _VERIFY_DETAIL_KEYS if k in result} or None
-        self._verified_at = time.time()
+        # Only a verdict read from the site is a verification; "unknown" (load failure, timeout,
+        # unreadable page) keeps the failed step but is not stamped as confirmed.
+        self._verified_at = time.time() if state != "unknown" else None
 
     def _on_disconnect(self) -> None:
         if self._closing:

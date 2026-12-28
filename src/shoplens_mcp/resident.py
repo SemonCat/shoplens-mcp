@@ -39,17 +39,41 @@ from .interactive import InteractiveSession, _quiet_close
 
 log = logging.getLogger("shoplens_mcp")
 
+CONTROL_STOP = b"stop\n"
+CONTROL_ACK = b"stopping\n"
+READY_ENV = "SHOPLENS_RESIDENT_READY"  # a nonce: `resident start` waits for "READY <nonce>"
 IN_MAX = 1 << 20  # largest client -> daemon message line (requests are small)
 OUT_MAX = 64 << 20  # largest daemon -> client line (a screenshot is base64 in one line)
 MAX_CLIENTS = 8
 SOCKET_PATH_MAX = 100  # below every POSIX sun_path limit
 
-# The profile must not bring old tabs or session state back to life.
+# The profile keeps what a persistent login needs (cookies and site storage) and as little
+# else as Firefox allows: no history, no disk cache, no form or password storage, no session
+# restore, and no page contents in session data.
 RESIDENT_PREFS: dict[str, Any] = {
     "browser.sessionstore.resume_from_crash": False,
     "browser.sessionstore.max_resumed_crashes": 0,
+    "browser.sessionstore.privacy_level": 2,
+    "browser.sessionstore.max_tabs_undo": 0,
+    "browser.sessionstore.max_windows_undo": 0,
     "browser.startup.page": 0,
     "browser.shell.checkDefaultBrowser": False,
+    "places.history.enabled": False,
+    "browser.formfill.enable": False,
+    "signon.rememberSignons": False,
+    "signon.autofillForms": False,
+    "browser.cache.disk.enable": False,
+    "browser.cache.offline.enable": False,
+    "browser.download.manager.addToRecentDocs": False,
+    "browser.urlbar.suggest.history": False,
+    "privacy.clearOnShutdown.history": True,
+    "privacy.clearOnShutdown.formdata": True,
+    "privacy.clearOnShutdown.cache": True,
+    "privacy.clearOnShutdown.downloads": True,
+    "privacy.clearOnShutdown.sessions": False,  # would end logins that a restart could keep
+    "privacy.clearOnShutdown.cookies": False,
+    "privacy.clearOnShutdown.offlineApps": False,
+    "privacy.sanitize.sanitizeOnShutdown": True,
 }
 
 
@@ -68,6 +92,7 @@ MESSAGES = {
     "socket_path_occupied": "socket 路徑被其他檔案占用，未刪除它。",
     "socket_path_too_long": "socket 路徑太長；請縮短 XDG_STATE_HOME。",
     "start_failed": "常駐程序未能啟動；詳見私有記錄檔。",
+    "browser_not_ready": "瀏覽器未能以未確認狀態啟動（需要圖形介面與已安裝的 Camoucat）；常駐程序未啟動。",
     "stop_timeout": "常駐程序沒有在時限內結束。",
     "unsupported_os": "常駐模式只支援 POSIX（Linux、macOS）。",
 }
@@ -91,6 +116,10 @@ class ResidentPaths:
     @property
     def socket(self) -> Path:
         return self.root / "sock"
+
+    @property
+    def control(self) -> Path:
+        return self.root / "ctl"
 
     @property
     def log(self) -> Path:
@@ -354,33 +383,71 @@ class ResidentDaemon:
         self._lock_fd: int | None = None
         self._server: asyncio.AbstractServer | None = None
         self._sock_ino: int | None = None
+        self._control: asyncio.AbstractServer | None = None
+        self._control_ino: int | None = None
         self.stopped = asyncio.Event()
 
     async def start(self) -> dict:
+        """Lock, clear leftovers, start the browser, then publish the sockets.
+
+        Nothing is served unless the browser came up "unverified" (no login tab, nothing
+        trusted); otherwise everything started so far is stopped again.
+        """
         if os.name != "posix":
             raise ResidentError("unsupported_os")
-        if len(os.fsencode(self.paths.socket)) > SOCKET_PATH_MAX:
-            raise ResidentError("socket_path_too_long")
+        for path in (self.paths.socket, self.paths.control):
+            if len(os.fsencode(path)) > SOCKET_PATH_MAX:
+                raise ResidentError("socket_path_too_long")
         ensure_private_dir(self.paths.root)
         self._lock_fd = acquire_singleton(self.paths.lock)
         try:
+            # Leftovers of a crashed daemon go first, while holding the lock and before anything
+            # else, so a client can never reach a stale socket of a daemon that is starting.
+            remove_stale_socket(self.paths.socket)
+            remove_stale_socket(self.paths.control)
             from . import server
 
             server.configure_resident(self.provider)
             status = await self.session.open_browser()
-            remove_stale_socket(self.paths.socket)
-            old = os.umask(0o177)
-            try:
-                self._server = await asyncio.start_unix_server(self._on_client, path=str(self.paths.socket),
-                                                               limit=IN_MAX)
-            finally:
-                os.umask(old)
-            os.chmod(self.paths.socket, 0o600)
+            if status.get("auth") != "unverified":
+                raise ResidentError("browser_not_ready")
+            self._control = await self._listen(self.paths.control, self._on_control, 64)
+            self._control_ino = os.lstat(self.paths.control).st_ino
+            self._server = await self._listen(self.paths.socket, self._on_client, IN_MAX)
             self._sock_ino = os.lstat(self.paths.socket).st_ino
             return status
         except BaseException:
             await self.stop()
             raise
+
+    @staticmethod
+    async def _listen(path: Path, handler: Any, limit: int) -> asyncio.AbstractServer:
+        old = os.umask(0o177)  # the socket is created owner-only, never briefly wider
+        try:
+            srv = await asyncio.start_unix_server(handler, path=str(path), limit=limit)
+        finally:
+            os.umask(old)
+        os.chmod(path, 0o600)
+        return srv
+
+    async def _on_control(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Private shutdown path: one fixed command from the same user, nothing else."""
+        try:
+            uid = _peer_uid(writer)
+            if uid is not None and uid != os.getuid():
+                return
+            try:
+                line = await asyncio.wait_for(reader.readline(), 5)
+            except (TimeoutError, ValueError, ConnectionError):
+                return
+            if line == CONTROL_STOP:
+                writer.write(CONTROL_ACK)
+                with contextlib.suppress(ConnectionError):
+                    await writer.drain()
+                self.stopped.set()
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
 
     async def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         uid = _peer_uid(writer)
@@ -416,18 +483,21 @@ class ResidentDaemon:
     async def stop(self) -> None:
         """Stop serving, close the browser cleanly (profile flushed), release the lock."""
         self.stopped.set()
-        if self._server is not None:
-            self._server.close()
+        for srv in (self._server, self._control):
+            if srv is not None:
+                srv.close()
         conns = list(self._conns)
         for task in conns:
             task.cancel()
         await asyncio.gather(*conns, return_exceptions=True)
         await self.session.close()
-        if self._sock_ino is not None:
-            with contextlib.suppress(OSError):
-                if os.lstat(self.paths.socket).st_ino == self._sock_ino:
-                    os.unlink(self.paths.socket)
-            self._sock_ino = None
+        for path, attr in ((self.paths.socket, "_sock_ino"), (self.paths.control, "_control_ino")):
+            ino = getattr(self, attr)
+            if ino is not None:
+                with contextlib.suppress(OSError):
+                    if os.lstat(path).st_ino == ino:  # only the socket this daemon created
+                        os.unlink(path)
+                setattr(self, attr, None)
         if self._lock_fd is not None:
             os.close(self._lock_fd)
             self._lock_fd = None
@@ -516,9 +586,10 @@ def serve_proxy() -> int:
 
 
 def run_daemon() -> int:
-    """Foreground daemon: runs until SIGTERM/SIGINT, then shuts down cleanly."""
+    """Foreground daemon: runs until SIGTERM/SIGINT or `resident stop`, then shuts down cleanly."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="shoplens: %(levelname)s %(message)s")
     os.environ.setdefault("CAMOUCAT_TELEMETRY", "0")
+    ready_nonce = os.environ.pop(READY_ENV, "")
 
     async def main() -> int:
         daemon = ResidentDaemon()
@@ -530,6 +601,9 @@ def run_daemon() -> int:
         except ResidentError as err:
             print(MESSAGES[err.code], file=sys.stderr)
             return 3 if err.code == "already_running" else 1
+        if ready_nonce:
+            # Only now (lock held, browser up and unverified, sockets published) is it ready.
+            os.write(1, f"READY {ready_nonce}\n".encode())
         print(f"shoplens: 常駐程序已啟動（auth: {status['auth']}）。", file=sys.stderr)
         try:
             await daemon.stopped.wait()
@@ -541,46 +615,107 @@ def run_daemon() -> int:
     return asyncio.run(main())
 
 
+def open_private_log(path: Path) -> int:
+    """The daemon's log: owner-only regular file, never followed through a symlink."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise ResidentError("unsafe_path") from None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        os.close(fd)
+        raise ResidentError("unsafe_path")
+    os.fchmod(fd, 0o600)
+    return fd
+
+
 def start_daemon(timeout: float = 90) -> int:
+    """Start the daemon in the background; succeed only on its own readiness line."""
+    import secrets
+    import selectors
+
     paths = resident_paths()
     if running_pid(paths.lock) is not None:
         print(MESSAGES["already_running"], file=sys.stderr)
         return 3
-    ensure_private_dir(paths.root)
-    log_fd = os.open(paths.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        ensure_private_dir(paths.root)
+        log_fd = open_private_log(paths.log)
+    except ResidentError as err:
+        print(MESSAGES[err.code], file=sys.stderr)
+        return 1
+    nonce = secrets.token_hex(16)
     try:
         proc = subprocess.Popen(
             [sys.executable, "-m", "shoplens_mcp", "resident", "run"],
-            stdin=subprocess.DEVNULL, stdout=log_fd, stderr=log_fd, start_new_session=True, close_fds=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log_fd, start_new_session=True,
+            close_fds=True, env={**os.environ, READY_ENV: nonce},
         )
     finally:
         os.close(log_fd)
+    expected = f"READY {nonce}\n".encode()
+    buf = b""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            print(MESSAGES["already_running" if proc.returncode == 3 else "start_failed"], file=sys.stderr)
-            return proc.returncode or 1
-        if stat.S_ISSOCK(_lstat_mode(paths.socket)) and running_pid(paths.lock) == proc.pid:
-            print(f"常駐程序已啟動（pid {proc.pid}）。登入狀態尚未確認：`shoplens-mcp resident status --verify`。")
-            return 0
-        time.sleep(0.2)
-    print(MESSAGES["start_failed"], file=sys.stderr)
-    return 1
+    with selectors.DefaultSelector() as sel:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        while time.monotonic() < deadline and len(buf) < 256:
+            if not sel.select(timeout=max(0.0, deadline - time.monotonic())):
+                break
+            chunk = os.read(proc.stdout.fileno(), 256)
+            if not chunk:
+                break  # the child exited (or closed stdout) without becoming ready
+            buf += chunk
+            if expected in buf:
+                proc.stdout.close()  # the child only writes this one line
+                print(f"常駐程序已啟動（pid {proc.pid}）。登入狀態尚未確認：`shoplens-mcp resident status --verify`。")
+                return 0
+    # Not ready: this child is ours, so stopping it is safe; never leave it running.
+    code = proc.poll()
+    if code is None:
+        proc.terminate()
+        try:
+            code = proc.wait(15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            code = proc.wait()
+    proc.stdout.close()
+    print(MESSAGES["already_running" if code == 3 else "start_failed"], file=sys.stderr)
+    return 3 if code == 3 else 1
 
 
-def stop_daemon(timeout: float = 30) -> int:
-    paths = resident_paths()
-    pid = running_pid(paths.lock)
-    if pid is None:
-        print(MESSAGES["not_running"], file=sys.stderr)
-        return 1
-    os.kill(pid, signal.SIGTERM)
+async def request_stop(paths: ResidentPaths, timeout: float = 30) -> bool:
+    """Ask the daemon that owns the control socket to stop, and wait until its lock is released."""
+    try:
+        reader, writer = await asyncio.open_unix_connection(str(paths.control))
+    except OSError:
+        raise ResidentError("not_running") from None
+    try:
+        writer.write(CONTROL_STOP)
+        await writer.drain()
+        if await asyncio.wait_for(reader.readline(), 10) != CONTROL_ACK:
+            raise ResidentError("not_running")
+    except (TimeoutError, ConnectionError):
+        raise ResidentError("not_running") from None
+    finally:
+        writer.close()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if running_pid(paths.lock) is None:
-            print("常駐程序已結束（瀏覽器已正常關閉）。")
-            return 0
-        time.sleep(0.2)
+            return True
+        await asyncio.sleep(0.2)
+    return False
+
+
+def stop_daemon(timeout: float = 30) -> int:
+    """Stop via the private control socket; no signal is ever sent to a pid read from a file."""
+    try:
+        stopped = asyncio.run(request_stop(resident_paths(), timeout))
+    except ResidentError as err:
+        print(MESSAGES[err.code], file=sys.stderr)
+        return 1
+    if stopped:
+        print("常駐程序已結束（瀏覽器已正常關閉）。")
+        return 0
     print(MESSAGES["stop_timeout"], file=sys.stderr)
     return 1
 
@@ -600,10 +735,3 @@ def status_daemon(verify: bool) -> int:
         return 1
     print(json.dumps({"running": True, **result}, ensure_ascii=False, indent=2))
     return 0 if result.get("ok") else 1
-
-
-def _lstat_mode(path: Path) -> int:
-    try:
-        return os.lstat(path).st_mode
-    except OSError:
-        return 0

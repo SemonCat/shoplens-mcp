@@ -895,7 +895,10 @@ class TaobaoProvider:
             "message": "已有登入狀態檔，尚未線上驗證。" if live else "登入狀態檔中沒有有效的登入 cookie。",
         }
         if verify and live:
-            result.update(await self._run(self._verify_login, timeout=self.settings.call_timeout_s * 2))
+            check = await self._run(self._verify_login, timeout=self.settings.call_timeout_s * 2)
+            result.update(check)
+            # verified_live means a verdict was read online; an unknown outcome is not one.
+            result["verified_live"] = check.get("live_status") in ("ok", "login_required", "challenge")
         return result
 
     async def _verify_login(self) -> dict:
@@ -936,6 +939,10 @@ class TaobaoProvider:
             if detail.get("verified") is not True or detail.get("item_id") != ref.item_id:
                 out["detail_status"] = last = "unknown"
                 continue
+            if "login_prompt_visible" in (detail.get("notices") or []):
+                # The product loaded, but under a login prompt: never a confirmation.
+                out["detail_status"] = "login_required"
+                return _verify_result(out, "login_required", "detail")
             out["detail_status"] = "ok"
             out["detail_has_price"] = detail.get("price") is not None
             return _verify_result(out, "ok", None)
@@ -958,6 +965,7 @@ _VERIFY_MESSAGES = {
 def _verify_result(out: dict, status: str, step: str | None) -> dict:
     live = status if status in ("ok", "login_required", "challenge") else "unknown"
     out.update(
+        verified_live=live != "unknown",  # only a verdict read from the site counts as verified
         live_status=live,
         failed_step=step,
         logged_in=True if live == "ok" else False if live == "login_required" else None,
