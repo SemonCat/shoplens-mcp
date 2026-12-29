@@ -69,6 +69,12 @@ SHOPEE_TOOL_TEXT = {
                         "只擷取已驗證蝦皮商品頁的主商品區塊（JPEG），中繼資料含 shop_id、item_id、canonical_url 與 app_url："
                         "僅保留標題、價格、主圖元素，其餘元素擷取前隱藏，擷取後再檢查一次。遇登入彈窗或驗證即拒絕。"),
 }
+SHOPEE_START_LOGIN_TEXT = (
+    "開始／重試人工登入蝦皮（同一工作階段）",
+    "互動模式：在同一個瀏覽器工作階段開啟（或帶到前景）唯一的蝦皮台灣登入分頁（https://shopee.tw/buyer/login）後立即回傳；"
+    "瀏覽器中斷時會重新啟動。請使用者在視窗中人工登入（含任何驗證；第三方登入會被攔截），完成後關閉登入分頁交回控制；"
+    "期間其他工具回傳 login_in_progress。之後以 check_login 查看確認結果。",
+)
 SHOPEE_ITEM_DESCRIPTION = ("蝦皮台灣商品網址：https://shopee.tw/product/<shop_id>/<item_id> 或 "
                            "https://shopee.tw/<名稱>-i.<shop_id>.<item_id>（追蹤參數會被丟棄）")
 RESIDENT_INSTRUCTIONS = (
@@ -209,7 +215,7 @@ async def take_screenshot(
 
 
 async def start_login() -> CallToolResult:
-    """互動模式：在同一個瀏覽器工作階段開啟（或帶到前景）唯一的登入分頁（淘寶，或以 --platform shopee 啟動時為蝦皮台灣）後立即回傳；瀏覽器中斷時會重新啟動。請使用者在視窗中人工登入（含任何驗證），完成後關閉登入分頁交回控制；期間其他工具回傳 login_in_progress。之後以 check_login 查看確認結果。"""
+    """互動模式：在同一個瀏覽器工作階段開啟（或帶到前景）唯一的淘寶登入分頁後立即回傳；瀏覽器中斷時會重新啟動。請使用者在視窗中人工登入（含任何驗證），完成後關閉登入分頁交回控制；期間其他工具回傳 login_in_progress。之後以 check_login 查看確認結果。"""
     result = await _call(provider().session.begin_login, False)  # returns at once; the tab opens in the background
     return _err(result) if isinstance(result, ShopLensError) else _ok(result)
 
@@ -228,6 +234,7 @@ def enable_interactive(extra_instructions: str = "") -> None:
                 readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True,
             ),
         )
+    _apply_start_login_text()
 
 
 def _base_instructions() -> str:
@@ -257,8 +264,27 @@ def configure_platform(platform: str) -> None:
         tool.title, tool.description, tool.annotations = title, description, annotations
         if isinstance(item, dict):
             item["description"] = item_text
+    _apply_start_login_text()
     mcp._mcp_server.instructions = _base_instructions() + (
         INTERACTIVE_INSTRUCTIONS if _interactive and not _resident else "")
+
+
+_TAOBAO_START_LOGIN: tuple[Any, ...] | None = None
+
+
+def _apply_start_login_text() -> None:
+    """start_login exists only in interactive/resident mode; give it this platform's wording."""
+    global _TAOBAO_START_LOGIN
+    tool = mcp._tool_manager.get_tool("start_login")
+    if tool is None:
+        return
+    if _TAOBAO_START_LOGIN is None:
+        _TAOBAO_START_LOGIN = (tool.title, tool.description, tool.annotations)
+    title, description, annotations = _TAOBAO_START_LOGIN
+    if _platform == "shopee":
+        title, description = SHOPEE_START_LOGIN_TEXT
+        annotations = annotations.model_copy(update={"title": title})
+    tool.title, tool.description, tool.annotations = title, description, annotations
 
 
 def configure_resident(provider_: TaobaoProvider) -> None:

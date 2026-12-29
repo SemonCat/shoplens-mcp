@@ -11,7 +11,7 @@
 >
 > 真實蝦皮台灣上的紀錄：
 >
-> - 2026-12-29 只做過一次**未登入（訪客）**的真實測試（常駐模式，`--platform shopee`）：搜尋 `杜邦線` 被導向 `https://shopee.tw/verify/traffic/error`，當時的版本在讀取頁面前就回報 `challenge`（`redirect_challenge`）。另以一般 Camoucat 開啟同一網址，看到的是登入提示（「請登入」「看起來您尚未登入。請登入以繼續，或返回首頁。」）。之後已修正為：只有這個網址可以載入來判斷，顯示這段登入提示時回報 `login_required`（`traffic_wall_login`），其他情況回報 `challenge`。**修正後尚未再連到真實網站測試**；蝦皮的登入後搜尋、商品詳情與截圖都**從未**在真實網站成功過。
+> - 2026-12-29 只做過一次**未登入（訪客）**的真實測試（常駐模式，`--platform shopee`）：搜尋 `杜邦線` 被導向 `https://shopee.tw/verify/traffic/error`，當時的版本在讀取頁面前就回報 `challenge`（`redirect_challenge`）。另以一般 Camoucat 開啟同一網址，看到的是登入提示（「請登入」「看起來您尚未登入。請登入以繼續，或返回首頁。」）。之後已修正為：只有這個網址可以載入來判斷，顯示這段登入提示時回報 `login_required`（`traffic_wall_login`），其他情況回報 `challenge`。修正後（`16c8f3c`）另一次獨立的真實**訪客**搜尋重現了這個流量牆，工具回報 `login_required`（`traffic_wall_login`）。**登入後**的搜尋、商品詳情與截圖都**從未**在真實網站測試或成功過。
 >
 > 這些只是單次的人工結果，不代表登入會持續有效，也不保證所有商品或欄位都能擷取；淘寶與蝦皮的頁面結構、風控與登入流程經常變動。失敗時工具會回傳明確的錯誤狀態，不會假裝成功。
 
@@ -164,7 +164,7 @@ MCP client 設定改用 `["run", "--directory", "/path/to/shoplens-mcp", "shople
 
 ### 選擇平台
 
-`--platform shopee` 可放在子命令前或後；不加時一律是淘寶，所有既有指令、路徑、工具文字與輸出都不變。
+`--platform shopee` 可放在子命令前或後；不加時一律是淘寶：狀態檔與常駐路徑、MCP 工具名稱與說明文字、instructions、工具輸出與 CLI 的 JSON 輸出都與之前相同（只有蝦皮的輸出會多一個 `platform` 欄位）。不同之處：CLI 的 `--help` 多了 `--platform` 與少數說明文字；淘寶的截圖也和蝦皮一樣，在擷取後標題改變時丟棄圖片（只會更嚴格）。
 
 ```bash
 uv run shoplens-mcp --platform shopee                     # MCP stdio server（蝦皮）
@@ -216,8 +216,8 @@ MCP client 設定：`["run", "--directory", "/path/to/shoplens-mcp", "shoplens-m
 ### 登入
 
 - 只能人工登入：`login --platform shopee` 或互動／常駐模式的 `start_login` 會開啟 `https://shopee.tw/buyer/login`，由你在視窗內自行完成（含簡訊驗證碼或任何驗證）。本工具不輸入帳密、不處理驗證。
-- WebAuthn／passkey 與瀏覽器密碼儲存停用（互動／常駐模式另在頁面腳本之前把 `navigator.credentials` 改為一律拒絕）。
-- **不支援第三方登入**：登入分頁（與它開出的彈出視窗）的主框架只能前往 `https://shopee.tw` 與其子網域。按下 Facebook、Google、Apple、LINE 等登入按鈕時，前往這些網站的導覽會被攔截（不會載入），所以這些方式**一定無法完成**；若你的蝦皮帳號只綁定第三方登入，目前無法使用本工具登入。請改用手機號碼／Email／使用者名稱加密碼（或簡訊驗證碼）登入。這個限制只針對主框架導覽：登入頁內嵌的其他網域 iframe 或資源（例如驗證元件）不在攔截範圍內，是否需要它們才能完成登入，尚未在真實網站確認。
+- WebAuthn／passkey 與瀏覽器密碼儲存停用，並在頁面腳本之前把 `navigator.credentials` 改為一律拒絕（`login --platform shopee`、互動與常駐模式都一樣）。
+- **不支援第三方登入**：三種登入方式（`login --platform shopee`、互動與常駐模式的 `start_login`）的登入分頁與它開出的彈出視窗，主框架都只能前往 `https://shopee.tw` 與其子網域。按下 Facebook、Google、Apple、LINE 等登入按鈕時，前往這些網站的導覽會被攔截（不會載入），所以這些方式**一定無法完成**；若你的蝦皮帳號只綁定第三方登入，目前無法使用本工具登入。請改用手機號碼／Email／使用者名稱加密碼（或簡訊驗證碼）登入。這個限制只針對主框架導覽：登入頁內嵌的其他網域 iframe 或資源（例如驗證元件）不在攔截範圍內，是否需要它們才能完成登入，尚未在真實網站確認。`login --platform shopee` 的分頁若被 HTTP 轉址帶離允許的網域（分頁會被關閉），按 Enter 時不會寫入狀態檔。（淘寶的 `login` 維持原狀，沒有這個導覽限制。）
 - 截圖與淘寶相同採允許清單（只留標題、價格、主圖），另外隱藏頁首（`navbar`）、帳號、頭像、表單、輸入框、浮動與固定元件；擷取前後各驗證一次商品與兩個 ID，期間出現登入提示或標題改變就丟棄圖片。
 
 ## MCP 設定

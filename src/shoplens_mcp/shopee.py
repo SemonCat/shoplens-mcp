@@ -38,6 +38,9 @@ IMAGE_HOST_SUFFIXES = ("img.susercontent.com",)
 # Cookies whose presence (with a real value) suggests a saved login. Never proof of one.
 AUTH_COOKIES = frozenset({"SPC_EC", "SPC_ST"})
 LOGIN_PROBE_QUERY = "手機殼"
+PUBLIC_SIGNED_OUT_MESSAGE = ("線上驗證未通過：蝦皮商品頁未登入也能公開瀏覽，這次讀取成功，但頁首顯示登入／註冊連結（未登入）。"
+                             "這不代表讀取商品需要登入。")
+ACCOUNT_UNKNOWN_MESSAGE = "無法確認登入：蝦皮商品頁讀取成功，但頁首看不出是否已登入，因此不判定為已登入。"
 
 _SHOP_ID = r"[1-9][0-9]{2,14}"
 _ITEM_ID = r"[1-9][0-9]{2,19}"
@@ -169,7 +172,8 @@ def categorize_blocked(url: str) -> str:
         return "login"
     if path.startswith("/verify/") or "captcha" in path:
         return "challenge"
-    if any(k in path for k in ("404", "not-found", "notfound", "error")):
+    # Whole path segments only: numeric IDs such as /shop/14045 must not read as "404".
+    if any(seg in ("404", "not-found", "notfound", "error") for seg in path.split("/")):
         return "unavailable"
     return "offsite"
 
@@ -399,9 +403,12 @@ PROBE_JS = r"""
   if (priceEl) while (brief.parentElement && !brief.contains(priceEl)) brief = brief.parentElement;
   let imgEl = null, area = 0;
   for (const el of all('img,[style*="background-image"]')) {
+    // A background-image element counts only as a leaf: a wrapper would widen the screenshot
+    // allowlist to everything inside it. Every candidate is size-capped to a product image.
+    if (el.tagName !== 'IMG' && el.children.length > 0) continue;
     if (inReco(el) || !shown(el) || !near(el) || !imgSrc(el)) continue;
     const r = el.getBoundingClientRect();
-    if (r.width < 200 || r.height < 200) continue;
+    if (r.width < 200 || r.height < 200 || r.width > 1000 || r.height > 1000) continue;
     if (r.width * r.height > area) { imgEl = el; area = r.width * r.height; }
   }
   const tr = titleEl.getBoundingClientRect();
@@ -769,3 +776,10 @@ class ShopeeProvider(TaobaoProvider):
         if header == "signed_out":
             return "login_required"
         return "ok" if header == "signed_in" else "unknown"
+
+    def _verdict_explanation(self, detail: dict, verdict: str) -> tuple[str, str | None]:
+        if "login_prompt_visible" in (detail.get("notices") or []):
+            return "login_required", None  # the shared "detail page asked for login" wording is accurate
+        if verdict == "login_required":
+            return "public_signed_out", PUBLIC_SIGNED_OUT_MESSAGE
+        return "account_unknown", ACCOUNT_UNKNOWN_MESSAGE

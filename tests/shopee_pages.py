@@ -201,3 +201,35 @@ def traffic_wall_late_login(ms: int = 800) -> str:
     inner = traffic_wall_login().split("<body>", 1)[1].split("</body>", 1)[0]
     return page("<div id='app'>載入中</div>", script=(
         f"setTimeout(() => {{ document.body.innerHTML = {json.dumps(inner)}; }}, {ms});"))
+
+
+# ---- main-image selection (screenshot allowlist)
+
+_GALLERY = "<div class='gal'><div class='g8Q'><img class='kZ2'"
+PRIVATE = "synthetic_private_in_wrapper"
+
+
+def bg_wrapper_product(item: str) -> str:
+    """A large wrapper with an inline background image around the real image and private text."""
+    html = product(item=item)
+    assert _GALLERY in html
+    return html.replace(_GALLERY, (
+        f"<div class='gal'><div class='g8Q' style=\"background-image:url('{IMG.format(n='bg')}');"
+        f"width:600px;height:620px\"><span class='x9k2'>{PRIVATE}</span><img class='kZ2'"))
+
+
+def bg_leaf_product(item: str) -> str:
+    """The main image drawn as a background of an element with no children."""
+    html = product(item=item)
+    start = html.index(_GALLERY)
+    end = html.index("</div></div>", start)
+    leaf = (f"<div class='gal'><div class='g8Q'><div class='kZ2' style=\"background-image:url('{IMG.format(n=item)}');"
+            "width:450px;height:450px\"></div>")
+    return html[:start] + leaf + html[end:]
+
+
+def oversized_bg_product(item: str) -> str:
+    """A page-sized background leaf behind the product: never the main image."""
+    hero = (f"<div class='hero' style=\"position:absolute;left:0;top:0;width:1250px;height:1250px;z-index:-1;"
+            f"background-image:url('{IMG.format(n='hero')}')\"></div>")
+    return product(item=item, extra=hero)

@@ -614,6 +614,59 @@ class InteractiveSession(BrowserSession):
         self._spawn(_quiet_close(page))
 
 
+class LoginNavGuard:
+    """For a state-file login (`shoplens-mcp login --platform shopee`): the same main-frame
+    allowlist and WebAuthn denial the interactive login tab gets.
+
+    Main-frame navigations off the allowlist (any tab or popup of the context) are aborted;
+    a tab that an HTTP redirect took off the allowlist is closed and `left_allowlist` set,
+    so the caller refuses to save. Needs a launch with main_world_eval=True.
+    """
+
+    def __init__(self, allowed: Callable[[str], bool]) -> None:
+        self._allowed = allowed
+        self.blocked = 0
+        self.left_allowlist = False
+
+    async def install(self, context: Any) -> None:
+        await context.add_init_script(script=MAIN_WORLD_PREFIX + WEBAUTHN_OFF_JS)
+        await context.route("**/*", self._route)
+        context.on("request", self._on_request)
+
+    async def _route(self, route: Any, request: Any) -> None:
+        main = False
+        try:
+            if request.is_navigation_request():
+                try:
+                    main = request.frame.parent_frame is None
+                except Exception:
+                    main = True  # unknown frame: fail closed
+        except Exception:
+            main = False
+        try:
+            if main and not self._allowed(request.url):
+                self.blocked += 1
+                await route.abort("blockedbyclient")
+            else:
+                await route.fallback()
+        except Exception:
+            pass
+
+    def _on_request(self, request: Any) -> None:
+        try:
+            if request.redirected_from is None or not request.is_navigation_request() or self._allowed(request.url):
+                return
+            if request.frame.parent_frame is not None:
+                return
+            page = request.frame.page
+        except Exception:
+            page = None
+        self.blocked += 1
+        self.left_allowlist = True
+        if page is not None:
+            asyncio.ensure_future(_quiet_close(page))
+
+
 async def _quiet_close(page: Any) -> None:
     with contextlib.suppress(Exception):
         await page.close()

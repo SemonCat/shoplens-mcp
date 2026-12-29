@@ -766,6 +766,10 @@ class TaobaoProvider:
             return "login_required"
         return "ok"
 
+    def _verdict_explanation(self, detail: dict, verdict: str) -> tuple[str, str | None]:
+        """(detail_status, message or None for the shared wording) of a non-ok verdict."""
+        return verdict, None
+
     def __init__(self, session: BrowserSession) -> None:
         self.session = session
         self.settings = session.settings
@@ -990,8 +994,11 @@ class TaobaoProvider:
                 continue
             verdict = self._detail_login_verdict(detail)
             if verdict != "ok":
-                out["detail_status"] = verdict
-                return _verify_result(out, verdict, "detail")
+                out["detail_status"], message = self._verdict_explanation(detail, verdict)
+                result = _verify_result(out, verdict, "detail")
+                if message:
+                    result["message"] = message
+                return result
             out["detail_status"] = "ok"
             out["detail_has_price"] = detail.get("price") is not None
             return _verify_result(out, "ok", None)

@@ -287,6 +287,8 @@ LOGIN_PAGE = sp.page(
 
 
 async def login_routes(context):
+    context.on("response", lambda r: RESPONDED.add(urlsplit(r.url).hostname or ""))
+
     async def handler(route, request):
         parts = urlsplit(request.url)
         host, path = parts.hostname or "", unquote(parts.path)
@@ -301,7 +303,7 @@ async def login_routes(context):
             reply = html(sp.page("<p>首頁</p>"))
         elif (host, path) == ("shopee.tw", "/search"):
             reply = html(sp.search(signed_in=authed))  # public: results are shown signed out too
-        elif host == "shopee.tw" and f"-i.{S}." in path or path.startswith(f"/product/{S}/"):
+        elif host == "shopee.tw" and (f"-i.{S}." in path or path.startswith(f"/product/{S}/")):
             item = path.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
             reply = html(sp.product(item=item, signed_in=authed))  # public product page either way
         try:

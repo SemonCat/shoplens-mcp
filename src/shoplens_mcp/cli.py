@@ -47,10 +47,13 @@ async def _login(platform: str = DEFAULT_PLATFORM) -> int:
         return 2
     settings = Settings.from_env()
     overrides: dict = {}
+    guard = None
     if platform != DEFAULT_PLATFORM:
-        from .interactive import LOGIN_SAFE_PREFS
+        from .interactive import LOGIN_SAFE_PREFS, LoginNavGuard, login_route
 
-        overrides = {"firefox_user_prefs": dict(LOGIN_SAFE_PREFS)}  # WebAuthn / passkeys and saved passwords off
+        # WebAuthn / passkeys and saved passwords off; the denial script needs the page's own world.
+        overrides = {"firefox_user_prefs": dict(LOGIN_SAFE_PREFS), "main_world_eval": True}
+        guard = LoginNavGuard(login_route(platform)[1])  # main frame: https shopee.tw only
     try:
         load_state(path, domains)
         use_state = True
@@ -60,7 +63,7 @@ async def _login(platform: str = DEFAULT_PLATFORM) -> int:
         use_state = False
     session = BrowserSession(
         Settings(**{**settings.__dict__, "headless": False, "max_pages": 1}), state_file=path, use_state=use_state,
-        launch_overrides=overrides, platform=platform,
+        launch_overrides=overrides, platform=platform, context_hook=guard.install if guard else None,
     )
     print(f"將開啟一個獨立瀏覽器視窗。請自行完成{name}登入（含任何驗證）；本工具不會代為處理驗證。")
     try:
@@ -69,6 +72,9 @@ async def _login(platform: str = DEFAULT_PLATFORM) -> int:
             answer = await asyncio.to_thread(input, "登入完成後按 Enter 儲存；輸入 q 後按 Enter 放棄：")
             if answer.strip().lower() == "q":
                 print("已放棄，未寫入任何檔案。")
+                return 1
+            if guard is not None and (guard.left_allowlist or page.is_closed()):
+                print("登入分頁被轉到允許的網域以外（例如第三方登入）或已關閉；未寫入任何檔案。", file=sys.stderr)
                 return 1
             count = save_state(path, await page.context.storage_state(), domains)
     except ShopLensError as err:
@@ -168,7 +174,8 @@ async def _smoke_checks(provider, query: str, limit: int, report: dict) -> bool:
         has_shop=detail["shop"] is not None,
         has_image=detail["image_url"] is not None,
         variant_groups=len(detail["variants"] or []),
-        has_reviews=detail["reviews"] is not None,
+        # Taobao returns "reviews"; Shopee returns "rating" (and no "reviews" key).
+        has_reviews=detail.get("reviews") is not None or detail.get("rating") is not None,
     )
     try:
         image, meta = await provider.screenshot(first["url"])

@@ -21,6 +21,7 @@ import contextlib
 import fcntl
 import logging
 import os
+import re
 import signal
 import socket
 import stat
@@ -104,11 +105,15 @@ MESSAGES = {
 }
 
 
+def _with_platform(text: str, platform: str) -> str:
+    """Point every `shoplens-mcp resident <cmd>` hint at this platform's daemon."""
+    if platform == DEFAULT_PLATFORM:
+        return text
+    return re.sub(r"`shoplens-mcp resident (\w+)`", rf"`shoplens-mcp resident \1 --platform {platform}`", text)
+
+
 def message(code: str, platform: str = DEFAULT_PLATFORM) -> str:
-    text = MESSAGES[code]
-    if platform != DEFAULT_PLATFORM:
-        text = text.replace("`shoplens-mcp resident start`", f"`shoplens-mcp resident start --platform {platform}`")
-    return text
+    return _with_platform(MESSAGES[code], platform)
 
 
 # ------------------------------------------------------------------ private files
@@ -524,11 +529,12 @@ class ResidentDaemon:
 
 
 @contextlib.asynccontextmanager
-async def resident_client(paths: ResidentPaths | None = None) -> AsyncIterator[Any]:
-    """An MCP ClientSession connected to the running daemon."""
+async def resident_client(paths: ResidentPaths | None = None,
+                          platform: str = DEFAULT_PLATFORM) -> AsyncIterator[Any]:
+    """An MCP ClientSession connected to the running daemon of `platform`."""
     from mcp import ClientSession
 
-    paths = paths or resident_paths()
+    paths = paths or resident_paths(platform)
     try:
         reader, writer = await asyncio.open_unix_connection(str(paths.socket), limit=OUT_MAX)
     except OSError:
@@ -547,7 +553,7 @@ async def resident_client(paths: ResidentPaths | None = None) -> AsyncIterator[A
 async def proxy(in_fd: int, out_fd: int, paths: ResidentPaths | None = None,
                 platform: str = DEFAULT_PLATFORM) -> int:
     """Forward MCP lines between stdio and the daemon, unchanged and bounded."""
-    paths = paths or resident_paths()
+    paths = paths or resident_paths(platform)
     try:
         reader, writer = await asyncio.open_unix_connection(str(paths.socket), limit=OUT_MAX)
     except OSError:
@@ -709,7 +715,8 @@ def start_daemon(timeout: float = 90, platform: str = DEFAULT_PLATFORM) -> int:
         os.close(ready_w)
         ready_w = -1  # only the child holds the write end now: EOF means it exited or gave up
         if _wait_ready(ready_r, f"READY {nonce}\n".encode(), time.monotonic() + timeout):
-            print(f"常駐程序已啟動（pid {proc.pid}）。登入狀態尚未確認：`shoplens-mcp resident status`。")
+            print(_with_platform(f"常駐程序已啟動（pid {proc.pid}）。登入狀態尚未確認：`shoplens-mcp resident status`。",
+                                 platform))
             proc = None  # running as intended; not ours to stop
             return 0
         code = _stop_child(proc)
@@ -793,6 +800,11 @@ def stop_daemon(timeout: float = 30, platform: str = DEFAULT_PLATFORM) -> int:
     return 1
 
 
+def _tag_platform(out: dict, platform: str) -> dict:
+    # Like check-login: the default (Taobao) output is unchanged; other platforms are named.
+    return out if platform == DEFAULT_PLATFORM else {**out, "platform": platform}
+
+
 def status_daemon(verify: bool, platform: str = DEFAULT_PLATFORM) -> int:
     import json
 
@@ -804,8 +816,8 @@ def status_daemon(verify: bool, platform: str = DEFAULT_PLATFORM) -> int:
     try:
         result = asyncio.run(main())
     except ResidentError as err:
-        print(json.dumps({"running": False, "platform": platform, "message": message(err.code, platform)},
-                         ensure_ascii=False, indent=2))
+        out = {"running": False, "message": message(err.code, platform)}
+        print(json.dumps(_tag_platform(out, platform), ensure_ascii=False, indent=2))
         return 1
-    print(json.dumps({"running": True, "platform": platform, **result}, ensure_ascii=False, indent=2))
+    print(json.dumps(_tag_platform({"running": True, **result}, platform), ensure_ascii=False, indent=2))
     return 0 if result.get("ok") else 1
