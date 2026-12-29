@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from .config import Settings, load_state, resolve_browser_executable, state_path
+from .config import DEFAULT_PLATFORM, Settings, load_state, resolve_browser_executable, state_domains, state_path
 from .errors import ShopLensError
 
 log = logging.getLogger("shoplens_mcp")
@@ -34,7 +34,10 @@ class BrowserSession:
         executable: str | None = None,
         launch_overrides: dict[str, Any] | None = None,
         use_state: bool = True,
+        platform: str = DEFAULT_PLATFORM,
     ) -> None:
+        self.platform = platform
+        self._state_domains = state_domains(platform)  # also validates the platform name
         self.settings = settings or Settings.from_env()
         self.state_file = state_file
         self._context_hook = context_hook
@@ -61,7 +64,7 @@ class BrowserSession:
         from camoucat.async_api import AsyncCamoucat
 
         exe = self._executable or resolve_browser_executable()
-        state = load_state(self.state_file or state_path()) if self._use_state else None
+        state = load_state(self._state_path(), self._state_domains) if self._use_state else None
         manager = AsyncCamoucat(
             headless=self.settings.headless,
             executable_path=exe,
@@ -95,12 +98,15 @@ class BrowserSession:
     async def _setup_context(self, browser: Any, context: Any) -> None:
         """Runs after the context exists and before any page does (subclass hook)."""
 
+    def _state_path(self) -> Path:
+        return self.state_file or state_path(self.platform)
+
     def _state_sig(self) -> tuple[int, int] | None:
         if not self._use_state:
             return None
         try:
-            st = (self.state_file or state_path()).stat()
-        except OSError:
+            st = self._state_path().stat()
+        except (OSError, ShopLensError):
             return None
         return (st.st_mtime_ns, st.st_size)
 

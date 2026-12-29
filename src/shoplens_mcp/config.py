@@ -16,6 +16,25 @@ MAX_STATE_BYTES = 5 * 1024 * 1024
 # Only first-party Taobao/Tmall cookies and storage are ever loaded or saved.
 STATE_DOMAINS = ("taobao.com", "tmall.com")
 
+# One platform per process. Each has its own state file, cookie domains and (resident) directory;
+# "taobao" is the default and keeps every pre-existing path and name.
+DEFAULT_PLATFORM = "taobao"
+PLATFORMS = ("taobao", "shopee")
+_STATE_FILES = {
+    "taobao": (STATE_ENV, "taobao-storage-state.json", STATE_DOMAINS),
+    "shopee": ("SHOPLENS_SHOPEE_TW_STATE", "shopee-tw-storage-state.json", ("shopee.tw",)),
+}
+
+
+def validate_platform(platform: object) -> str:
+    if platform not in PLATFORMS:
+        raise ValueError("unknown platform")
+    return platform  # type: ignore[return-value]
+
+
+def state_domains(platform: str = DEFAULT_PLATFORM) -> tuple[str, ...]:
+    return _STATE_FILES[validate_platform(platform)][2]
+
 
 def _env_float(name: str, default: float, lo: float, hi: float) -> float:
     try:
@@ -48,31 +67,41 @@ class Settings:
         )
 
 
-def default_state_path() -> Path:
+def default_state_path(platform: str = DEFAULT_PLATFORM) -> Path:
     base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(base) / "shoplens-mcp" / "taobao-storage-state.json"
+    return Path(base) / "shoplens-mcp" / _STATE_FILES[validate_platform(platform)][1]
 
 
-def state_path() -> Path:
-    raw = os.environ.get(STATE_ENV, "").strip()
-    return Path(raw).expanduser() if raw else default_state_path()
+def _configured_state_path(platform: str) -> Path:
+    raw = os.environ.get(_STATE_FILES[platform][0], "").strip()
+    return Path(raw).expanduser() if raw else default_state_path(platform)
 
 
-def _domain_ok(domain: object) -> bool:
+def state_path(platform: str = DEFAULT_PLATFORM) -> Path:
+    path = _configured_state_path(validate_platform(platform))
+    if platform != DEFAULT_PLATFORM:
+        # Real isolation: a non-default platform never shares a state file with another platform.
+        for other in PLATFORMS:
+            if other != platform and os.path.abspath(_configured_state_path(other)) == os.path.abspath(path):
+                raise ShopLensError("login_required", "state_path_shared")
+    return path
+
+
+def _domain_ok(domain: object, domains: tuple[str, ...] = STATE_DOMAINS) -> bool:
     if not isinstance(domain, str):
         return False
     d = domain.lower().lstrip(".")
-    return any(d == s or d.endswith("." + s) for s in STATE_DOMAINS)
+    return any(d == s or d.endswith("." + s) for s in domains)
 
 
-def _origin_ok(origin: object) -> bool:
+def _origin_ok(origin: object, domains: tuple[str, ...] = STATE_DOMAINS) -> bool:
     if not isinstance(origin, str) or not origin.startswith("https://"):
         return False
-    return _domain_ok(origin[len("https://"):].split("/", 1)[0].split(":", 1)[0])
+    return _domain_ok(origin[len("https://"):].split("/", 1)[0].split(":", 1)[0], domains)
 
 
-def filter_state(state: object) -> dict:
-    """Keep well-formed Taobao/Tmall cookies and origins only; raise on bad shape."""
+def filter_state(state: object, domains: tuple[str, ...] = STATE_DOMAINS) -> dict:
+    """Keep well-formed cookies and origins of `domains` only (default Taobao/Tmall); raise on bad shape."""
     if not isinstance(state, dict):
         raise ShopLensError("login_required", "state_invalid")
     cookies = state.get("cookies", [])
@@ -85,17 +114,17 @@ def filter_state(state: object) -> dict:
         if isinstance(c, dict)
         and isinstance(c.get("name"), str)
         and isinstance(c.get("value"), str)
-        and _domain_ok(c.get("domain"))
+        and _domain_ok(c.get("domain"), domains)
     ]
     keep_origins = [
         o
         for o in origins
-        if isinstance(o, dict) and _origin_ok(o.get("origin")) and isinstance(o.get("localStorage", []), list)
+        if isinstance(o, dict) and _origin_ok(o.get("origin"), domains) and isinstance(o.get("localStorage", []), list)
     ]
     return {"cookies": keep_cookies, "origins": keep_origins}
 
 
-def load_state(path: Path) -> dict | None:
+def load_state(path: Path, domains: tuple[str, ...] = STATE_DOMAINS) -> dict | None:
     """The filtered storage state, or None when no state file exists."""
     try:
         st = path.lstat()
@@ -110,7 +139,7 @@ def load_state(path: Path) -> dict | None:
             data = json.loads(fh.read())
     except (OSError, ValueError):
         raise ShopLensError("login_required", "state_invalid") from None
-    return filter_state(data)
+    return filter_state(data, domains)
 
 
 def state_permissions_loose(path: Path) -> bool:
@@ -120,9 +149,9 @@ def state_permissions_loose(path: Path) -> bool:
         return False
 
 
-def save_state(path: Path, state: dict) -> int:
+def save_state(path: Path, state: dict, domains: tuple[str, ...] = STATE_DOMAINS) -> int:
     """Atomically write the filtered state with owner-only permissions."""
-    clean = filter_state(state)
+    clean = filter_state(state, domains)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

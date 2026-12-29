@@ -22,6 +22,20 @@ STATUS_MESSAGES: dict[str, str] = {
     "save_failed": "無法寫入登入狀態檔（目錄或檔案無法寫入）。",
 }
 
+# Platform-specific wording; statuses and reasons are identical across platforms.
+PLATFORM_MESSAGES: dict[str, dict[str, str]] = {
+    "shopee": {
+        "invalid_input": "輸入不合法：只接受 https://shopee.tw/product/<shopid>/<itemid> 或 "
+                         "https://shopee.tw/<名稱>-i.<shopid>.<itemid> 的蝦皮台灣商品網址。",
+        "login_required": "需要登入。請在本機執行 `shoplens-mcp login --platform shopee` 以人工登入蝦皮。",
+        "save_failed": "無法寫入蝦皮登入狀態檔（目錄或檔案無法寫入）。",
+    },
+}
+
+
+def message_for(status: str, platform: str | None = None) -> str:
+    return PLATFORM_MESSAGES.get(platform or "", {}).get(status) or STATUS_MESSAGES[status]
+
 
 class ShopLensError(Exception):
     """A non-success outcome. `reason` is a short fixed code for diagnostics."""
@@ -33,10 +47,10 @@ class ShopLensError(Exception):
         self.status = status
         self.reason = reason
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self, platform: str | None = None) -> dict[str, object]:
         return {
             "ok": False,
             "status": self.status,
             "reason": self.reason,
-            "message": STATUS_MESSAGES[self.status],
+            "message": message_for(self.status, platform),
         }

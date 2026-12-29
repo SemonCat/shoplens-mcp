@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import Settings, resolve_browser_executable
+from .config import DEFAULT_PLATFORM, Settings, resolve_browser_executable, validate_platform
 from .errors import ShopLensError
 from .interactive import InteractiveSession, _quiet_close
 
@@ -104,6 +104,13 @@ MESSAGES = {
 }
 
 
+def message(code: str, platform: str = DEFAULT_PLATFORM) -> str:
+    text = MESSAGES[code]
+    if platform != DEFAULT_PLATFORM:
+        text = text.replace("`shoplens-mcp resident start`", f"`shoplens-mcp resident start --platform {platform}`")
+    return text
+
+
 # ------------------------------------------------------------------ private files
 
 
@@ -132,10 +139,15 @@ class ResidentPaths:
         return self.root / "log"
 
 
-def resident_paths() -> ResidentPaths:
-    """Fixed locations under $XDG_STATE_HOME (or ~/.local/state); never taken from clients."""
+def resident_paths(platform: str = DEFAULT_PLATFORM) -> ResidentPaths:
+    """Fixed locations under $XDG_STATE_HOME (or ~/.local/state); never taken from clients.
+
+    Each platform has its own directory, so profile, lock, sockets and log never overlap;
+    Taobao keeps the original "resident" directory.
+    """
     base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return ResidentPaths(Path(base) / "shoplens-mcp" / "resident")
+    name = "resident" if validate_platform(platform) == DEFAULT_PLATFORM else f"resident-{platform}"
+    return ResidentPaths(Path(base) / "shoplens-mcp" / name)
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -252,11 +264,11 @@ class ResidentSession(InteractiveSession):
 
     def __init__(self, profile_dir: Path, settings: Settings | None = None, *, headless: bool = False,
                  executable: str | None = None, launch_overrides: dict[str, Any] | None = None,
-                 context_hook: Any = None) -> None:
+                 context_hook: Any = None, platform: str = DEFAULT_PLATFORM) -> None:
         overrides = dict(launch_overrides or {})
         overrides["firefox_user_prefs"] = {**overrides.get("firefox_user_prefs", {}), **RESIDENT_PREFS}
         super().__init__(settings, headless=headless, executable=executable, launch_overrides=overrides,
-                         context_hook=context_hook)
+                         context_hook=context_hook, platform=platform)
         self.profile_dir = profile_dir
 
     async def open_browser(self) -> dict:
@@ -378,12 +390,14 @@ async def mcp_line_streams(reader: asyncio.StreamReader, writer: asyncio.StreamW
 
 class ResidentDaemon:
     def __init__(self, session: ResidentSession | None = None, provider: Any = None,
-                 paths: ResidentPaths | None = None, max_clients: int = MAX_CLIENTS) -> None:
-        from .taobao import TaobaoProvider
+                 paths: ResidentPaths | None = None, max_clients: int = MAX_CLIENTS,
+                 platform: str = DEFAULT_PLATFORM) -> None:
+        from .server import provider_class
 
-        self.paths = paths or resident_paths()
-        self.session = session or ResidentSession(self.paths.profile)
-        self.provider = provider or TaobaoProvider(self.session)
+        self.platform = validate_platform(platform)
+        self.paths = paths or resident_paths(platform)
+        self.session = session or ResidentSession(self.paths.profile, platform=platform)
+        self.provider = provider or provider_class(platform)(self.session)
         self._clients = asyncio.Semaphore(max_clients)
         self._conns: set[asyncio.Task] = set()
         self._lock_fd: int | None = None
@@ -530,13 +544,14 @@ async def resident_client(paths: ResidentPaths | None = None) -> AsyncIterator[A
 # ------------------------------------------------------------------ stdio proxy
 
 
-async def proxy(in_fd: int, out_fd: int, paths: ResidentPaths | None = None) -> int:
+async def proxy(in_fd: int, out_fd: int, paths: ResidentPaths | None = None,
+                platform: str = DEFAULT_PLATFORM) -> int:
     """Forward MCP lines between stdio and the daemon, unchanged and bounded."""
     paths = paths or resident_paths()
     try:
         reader, writer = await asyncio.open_unix_connection(str(paths.socket), limit=OUT_MAX)
     except OSError:
-        print(MESSAGES["not_running"], file=sys.stderr)
+        print(message("not_running", platform), file=sys.stderr)
         return 2
     loop = asyncio.get_running_loop()
     stdin = asyncio.StreamReader(limit=IN_MAX)
@@ -581,24 +596,24 @@ async def proxy(in_fd: int, out_fd: int, paths: ResidentPaths | None = None) -> 
     return 0
 
 
-def serve_proxy() -> int:
+def serve_proxy(platform: str = DEFAULT_PLATFORM) -> int:
     protocol_fd = os.dup(1)
     os.dup2(2, 1)  # nothing but forwarded MCP lines may reach the client's stdout
     sys.stdout = sys.stderr
-    return asyncio.run(proxy(0, protocol_fd))
+    return asyncio.run(proxy(0, protocol_fd, resident_paths(platform), platform))
 
 
 # ------------------------------------------------------------------ CLI commands
 
 
-def run_daemon() -> int:
+def run_daemon(platform: str = DEFAULT_PLATFORM) -> int:
     """Foreground daemon: runs until SIGTERM/SIGINT or `resident stop`, then shuts down cleanly."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="shoplens: %(levelname)s %(message)s")
     os.environ.setdefault("CAMOUCAT_TELEMETRY", "0")
     ready = _take_ready_channel(os.environ.pop(READY_ENV, ""))
 
     async def main() -> int:
-        daemon = ResidentDaemon()
+        daemon = ResidentDaemon(platform=platform)
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, daemon.stopped.set)
@@ -665,11 +680,11 @@ def open_private_log(path: Path) -> int:
     return fd
 
 
-def start_daemon(timeout: float = 90) -> int:
+def start_daemon(timeout: float = 90, platform: str = DEFAULT_PLATFORM) -> int:
     """Start the daemon in the background; succeed only on its own readiness line."""
     import secrets
 
-    paths = resident_paths()
+    paths = resident_paths(platform)
     if running_pid(paths.lock) is not None:
         print(MESSAGES["already_running"], file=sys.stderr)
         return 3
@@ -686,7 +701,8 @@ def start_daemon(timeout: float = 90) -> int:
         ready_r, ready_w = os.pipe()  # a dedicated readiness channel; stdout is not used for it
         os.set_inheritable(ready_w, True)
         proc = subprocess.Popen(
-            [sys.executable, "-m", "shoplens_mcp", "resident", "run"],
+            [sys.executable, "-m", "shoplens_mcp", "resident", "run"]
+            + ([] if platform == DEFAULT_PLATFORM else ["--platform", platform]),
             stdin=subprocess.DEVNULL, stdout=log_fd, stderr=log_fd, start_new_session=True,
             close_fds=True, pass_fds=(ready_w,), env={**os.environ, READY_ENV: f"{ready_w}:{nonce}"},
         )
@@ -763,12 +779,12 @@ async def request_stop(paths: ResidentPaths, timeout: float = 30) -> bool:
     return False
 
 
-def stop_daemon(timeout: float = 30) -> int:
+def stop_daemon(timeout: float = 30, platform: str = DEFAULT_PLATFORM) -> int:
     """Stop via the private control socket; no signal is ever sent to a pid read from a file."""
     try:
-        stopped = asyncio.run(request_stop(resident_paths(), timeout))
+        stopped = asyncio.run(request_stop(resident_paths(platform), timeout))
     except ResidentError as err:
-        print(MESSAGES[err.code], file=sys.stderr)
+        print(message(err.code, platform), file=sys.stderr)
         return 1
     if stopped:
         print("常駐程序已結束（瀏覽器已正常關閉）。")
@@ -777,18 +793,19 @@ def stop_daemon(timeout: float = 30) -> int:
     return 1
 
 
-def status_daemon(verify: bool) -> int:
+def status_daemon(verify: bool, platform: str = DEFAULT_PLATFORM) -> int:
     import json
 
     async def main() -> dict:
-        async with resident_client() as client:
+        async with resident_client(resident_paths(platform)) as client:
             res = await client.call_tool("check_login", {"verify": verify})
             return res.structuredContent or {}
 
     try:
         result = asyncio.run(main())
     except ResidentError as err:
-        print(json.dumps({"running": False, "message": MESSAGES[err.code]}, ensure_ascii=False, indent=2))
+        print(json.dumps({"running": False, "platform": platform, "message": message(err.code, platform)},
+                         ensure_ascii=False, indent=2))
         return 1
-    print(json.dumps({"running": True, **result}, ensure_ascii=False, indent=2))
+    print(json.dumps({"running": True, "platform": platform, **result}, ensure_ascii=False, indent=2))
     return 0 if result.get("ok") else 1

@@ -11,7 +11,7 @@
 >
 > 這只是單次的人工結果，不代表登入會持續有效，也不保證所有商品或欄位都能擷取；淘寶的頁面結構、風控與登入流程經常變動。失敗時工具會回傳明確的錯誤狀態，不會假裝成功。
 
-- 平台：**僅淘寶／天貓商品頁**（其他平台尚未支援）
+- 平台：預設為**淘寶／天貓商品頁**；以 `--platform shopee` 啟動的程序改為只服務**蝦皮台灣（shopee.tw）**（實驗性，**尚未在真實網站驗收**，見[蝦皮台灣](#蝦皮台灣shopeetw實驗性尚未在真實網站驗收)）。一個程序只服務一個平台。
 - 授權：MIT
 
 ## 工具
@@ -154,6 +154,67 @@ MCP client 設定改用 `["run", "--directory", "/path/to/shoplens-mcp", "shople
 - **socket 只說 MCP**：沒有 HTTP、TCP、CDP，也沒有任意指令、腳本或檔案操作。Linux 上會檢查連線者的 uid；其他系統依賴目錄權限。同時最多 8 個 client；過大或格式錯誤的訊息只會中斷那一條連線。client 中途離開時，它尚未完成的呼叫會被取消、分頁關閉，常駐瀏覽器與登入不受影響。
 - **替代方案**：常駐程序無法使用時，改用一般模式（狀態檔）或 `serve --interactive`。
 
+## 蝦皮台灣（shopee.tw，實驗性，尚未在真實網站驗收）
+
+> **誠實聲明：** 蝦皮支援只用**手寫的合成頁面**做過離線測試（`tests/test_shopee_*.py`、`tests/test_stdio_shopee.py`），**從未**連到真實的 shopee.tw，也沒有用真實帳號登入過。蝦皮的 class 名稱是自動產生且經常變動，本工具改用標題（`h1`）、價格格式（`$1,299`）、「查看賣場」等文字與頁首登入連結等線索判斷；這些線索是依一般認知的頁面結構寫的，真實頁面很可能不同，預期會出現 `unknown`、`login_required` 或欄位缺漏。蝦皮對自動化瀏覽可能要求登入或出現流量驗證（`/verify/traffic`），本工具不會處理驗證。
+
+### 選擇平台
+
+`--platform shopee` 可放在子命令前或後；不加時一律是淘寶，所有既有指令、路徑、工具文字與輸出都不變。
+
+```bash
+uv run shoplens-mcp --platform shopee                     # MCP stdio server（蝦皮）
+uv run shoplens-mcp serve --platform shopee --interactive # 同一工作階段人工登入
+uv run shoplens-mcp login --platform shopee               # 人工登入並儲存蝦皮狀態檔
+uv run shoplens-mcp check-login --platform shopee [--verify]
+uv run shoplens-mcp resident start --platform shopee      # 也有 run / stop / status
+uv run shoplens-mcp serve --resident --platform shopee
+uv run shoplens-mcp smoke --platform shopee --query 保溫瓶   # 選用，需連網
+```
+
+MCP client 設定：`["run", "--directory", "/path/to/shoplens-mcp", "shoplens-mcp", "serve", "--platform", "shopee"]`。要同時查淘寶與蝦皮，請註冊**兩個** MCP server（例如 `shoplens` 與 `shoplens-shopee`）。工具名稱相同（`check_login`、`search_products`、`get_product_detail`、`take_screenshot`，互動／常駐模式另有 `start_login`），說明文字與 MCP instructions 會換成蝦皮版本。
+
+### 隔離
+
+| 項目 | 淘寶（預設，不變） | 蝦皮台灣 |
+| --- | --- | --- |
+| 狀態檔 | `SHOPLENS_TAOBAO_STATE` 或 `$XDG_STATE_HOME/shoplens-mcp/taobao-storage-state.json` | `SHOPLENS_SHOPEE_TW_STATE` 或 `$XDG_STATE_HOME/shoplens-mcp/shopee-tw-storage-state.json` |
+| 載入／儲存的 cookie 網域 | `taobao.com`、`tmall.com` | 只有 `shopee.tw`（含子網域）；`shopee.sg` 等其他國家站與第三方網域一律丟棄 |
+| 常駐目錄（profile、`sock`、`ctl`、`lock`、`log`） | `$XDG_STATE_HOME/shoplens-mcp/resident/` | `$XDG_STATE_HOME/shoplens-mcp/resident-shopee/` |
+| 瀏覽器程序與 context | 各自獨立 | 各自獨立 |
+
+兩個平台的常駐程序可以同時執行，各自持有自己的鎖。若把蝦皮狀態檔設成與淘寶相同的路徑，蝦皮端會拒絕（`login_required`／`state_path_shared`）。
+
+### 輸入
+
+`item` 只接受 `https://shopee.tw` 的兩種商品網址：
+
+- `https://shopee.tw/product/<shop_id>/<item_id>`
+- `https://shopee.tw/<商品名稱>-i.<shop_id>.<item_id>`（名稱可為中文或百分比編碼，會被丟棄）
+
+主機必須完全是 `shopee.tw`（不接受 `www.`、其他國家站、帳密、連接埠、結尾斜線），只接受 HTTPS。查詢字串（如 `sp_atk`、`xptdk` 追蹤參數）與 `#` 片段一律丟棄，網址只用兩個 ID 重建為 `https://shopee.tw/product/<shop_id>/<item_id>`。不接受單獨的數字 ID、`s.shopee.tw` 短網址、`universal-link` 等其他路徑或 App scheme；工具也不會跟隨或信任追蹤轉址。
+
+### 輸出
+
+- 搜尋候選、詳情與截圖中繼資料都帶 `shop_id` 與 `item_id`（皆為字串），每一步都比對**兩個** ID；同一個 `item_id` 配上不同 `shop_id` 視為不同商品。
+- `url`／`canonical_url` 與 `app_url` 相同，都是 `https://shopee.tw/product/<shop_id>/<item_id>`。shopee.tw 商品網址是蝦皮 App 註冊的網址形式（universal link／app link）：裝置上裝有蝦皮 App 時**可能**直接開啟 App，否則開啟網頁。這點**未經實機測試**；不輸出任何自訂 scheme。
+- 價格 `currency` 固定 `TWD`，支援 `$1,299`、`NT$88` 與 `$199 - $399` 區間；`amount` 格式與淘寶相同（`"1299.00"`）。劃線的原價不採用；含其他幣別符號的文字不解析。
+- 詳情另有 `shop`（「查看賣場」區塊中可見的賣場名稱）、`variants`（主商品區有標題的規格按鈕群組，含停用狀態；「數量」與購買按鈕排除）、`rating`（`score`、`count_text`、`sold_text`，可見時才有）。搜尋候選另有 `sold_text`，`shop` 一律為 `null`（搜尋卡片不可靠）。
+- 圖片只接受 `*.img.susercontent.com` 與 `cf.shopee.tw` 的 `/file/…` 路徑，移除查詢參數。
+
+### 驗證與偵測
+
+- 詳情／截圖：最終網址（含單頁應用以 History API 改寫的網址）必須是 shopee.tw 商品網址且兩個 ID 都相符；`canonical`、`og:url` 與 JSON-LD Product 的 `url` 若指向其他商品則拒絕；標題必須來自主商品區（排除「您可能也喜歡」「相似商品」「賣場其他好物」等區塊）；只有標題、沒有價格也沒有主圖時不算商品頁。
+- 蝦皮是單頁應用：內容、登入牆與「此商品不存在」可能在不換網址的情況下出現。工具會在等待期間重複探測，並在每次讀取前重新檢查網址。被導向（含 History API 改寫成）`/buyer/…` 視為 `login_required`，`/verify/…` 或含 captcha 的路徑視為 `challenge`，頁面層級的「此商品不存在／已下架」視為 `unavailable`（商品描述與評價內的文字不算）。畫面上出現密碼欄位、蓋住標題的登入對話框、或頁面最上層的驗證框，分別回報 `login_required` 與 `challenge`。
+- **不以公開頁面判定已登入**：蝦皮未登入也可能看得到搜尋與商品。`check_login(verify=true)` 與互動模式交回時，除了「搜尋→同一商品詳情」驗證，還要求該商品頁頁首**有已登入的帳號區且沒有登入／註冊連結**才算 `logged_in`；頁首顯示登入／註冊連結回報 `login_required`，兩者都看不出來則回報 `unknown`。帳號名稱只用來判斷，從不回傳。狀態檔中有 `SPC_EC`／`SPC_ST` cookie 只表示「可能有登入」（`logged_in: null`），不是證明。
+
+### 登入
+
+- 只能人工登入：`login --platform shopee` 或互動／常駐模式的 `start_login` 會開啟 `https://shopee.tw/buyer/login`，由你在視窗內自行完成（含簡訊驗證碼或任何驗證）。本工具不輸入帳密、不處理驗證。
+- WebAuthn／passkey 與瀏覽器密碼儲存停用（互動／常駐模式另在頁面腳本之前把 `navigator.credentials` 改為一律拒絕）。
+- 登入分頁只能前往 `https://shopee.tw` 與其子網域；**Facebook、Google、Apple、LINE 等第三方登入會被攔截**，請改用手機號碼／Email／帳號密碼或 QR code 登入。
+- 截圖與淘寶相同採允許清單（只留標題、價格、主圖），另外隱藏頁首（`navbar`）、帳號、頭像、表單、輸入框、浮動與固定元件；擷取前後各驗證一次商品與兩個 ID，期間出現登入提示或標題改變就丟棄圖片。
+
 ## MCP 設定
 
 Claude Code：
@@ -187,6 +248,7 @@ server 的 stdout 只輸出 MCP 協定訊息；程式內部把 fd 1 導向 stder
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |
 | `SHOPLENS_TAOBAO_STATE` | `$XDG_STATE_HOME/shoplens-mcp/taobao-storage-state.json` | 登入狀態檔 |
+| `SHOPLENS_SHOPEE_TW_STATE` | `$XDG_STATE_HOME/shoplens-mcp/shopee-tw-storage-state.json` | 蝦皮台灣登入狀態檔（`--platform shopee`） |
 | `SHOPLENS_BROWSER_PATH` | （Camoucat 已安裝的配對版本） | 瀏覽器執行檔 |
 | `SHOPLENS_HEADLESS` | `1` | `0` 顯示視窗（除錯用） |
 | `SHOPLENS_MAX_PAGES` | `2` | 同時開啟的分頁上限（1–4），超過的請求排隊 |
@@ -288,3 +350,5 @@ SHOPLENS_LIVE_SMOKE=1 SHOPLENS_LIVE_QUERY=保温杯 uv run pytest -m live -s
 ```
 
 smoke 只輸出狀態碼與是否取得各欄位，不輸出網址或頁面內容。
+
+蝦皮台灣的離線測試：`tests/test_shopee_offline.py`（網址、價格、分類、登入判定與平台隔離，不需瀏覽器）、`tests/test_shopee_browser.py`（無頭 Camoucat＋手寫的合成蝦皮頁面：單頁應用延遲載入與 History API 改寫網址、登入牆、驗證、找不到商品、截圖遮蔽，以及以程式模擬的人工登入）、`tests/test_stdio_shopee.py`（真正的 console entry point）。這些都**不是**真實網站驗收；真實網站只能以 `smoke --platform shopee` 人工驗收，目前沒有任何紀錄。

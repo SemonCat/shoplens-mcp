@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
 from .browser import BrowserSession
-from .config import load_state, state_path
+from .config import load_state, state_domains, state_path
 from .errors import ShopLensError
 
 log = logging.getLogger("shoplens_mcp")
@@ -647,9 +647,11 @@ class _Guard:
     The final URL is checked again before every extraction.
     """
 
-    def __init__(self, page: Any) -> None:
+    def __init__(self, page: Any, allowed: Any = None, categorize: Any = None) -> None:
         self.page = page
         self.blocked: list[str] = []
+        self._allowed = allowed or is_allowed_main_url
+        self._categorize = categorize or categorize_blocked
 
     async def install(self) -> None:
         await self.page.route("**/*", self._route)
@@ -665,8 +667,8 @@ class _Guard:
         except Exception:
             main = False
         try:
-            if main and not is_allowed_main_url(request.url):
-                self.blocked.append(categorize_blocked(request.url))
+            if main and not self._allowed(request.url):
+                self.blocked.append(self._categorize(request.url))
                 await route.abort("blockedbyclient")
             elif request.resource_type in ("media", "websocket", "eventsource"):
                 await route.abort("blockedbyclient")
@@ -688,12 +690,12 @@ class _Guard:
             return True  # unknown frame: fail closed
 
     def _refuse(self, url: str) -> None:
-        self.blocked.append(categorize_blocked(url))
+        self.blocked.append(self._categorize(url))
         asyncio.ensure_future(_quiet(self.page.close()))
 
     def _on_request(self, request: Any) -> None:
         if request.redirected_from is not None and self._is_main_navigation(request):
-            if not is_allowed_main_url(request.url):
+            if not self._allowed(request.url):
                 self._refuse(request.url)
 
     def _on_response(self, response: Any) -> None:
@@ -704,13 +706,13 @@ class _Guard:
             target = urljoin(response.url, location) if location else ""
         except Exception:
             return
-        if target and not is_allowed_main_url(target):
+        if target and not self._allowed(target):
             self._refuse(target)
 
     def check(self) -> None:
         classify_blocked(self.blocked)
-        if not is_allowed_main_url(self.page.url):
-            classify_blocked([categorize_blocked(self.page.url)])
+        if not self._allowed(self.page.url):
+            classify_blocked([self._categorize(self.page.url)])
 
 
 async def _quiet(aw: Any) -> None:
@@ -719,6 +721,51 @@ async def _quiet(aw: Any) -> None:
 
 
 class TaobaoProvider:
+    """Taobao/Tmall. Platform-specific steps are the small hook methods below, which
+    ShopeeProvider overrides; the browsing, settling and verification flow is shared."""
+
+    platform = "taobao"
+    login_command = "shoplens-mcp login"
+
+    # ---- platform hooks (looked up at call time, so module-level names stay patchable)
+
+    def _new_guard(self, page: Any) -> _Guard:
+        return _Guard(page)
+
+    def _probe_js(self) -> str:
+        return PROBE_JS
+
+    def _search_url(self, query: str) -> str:
+        return search_url(query)
+
+    def _classify_search(self, probe: dict, limit: int) -> dict:
+        return classify_search(probe, limit)
+
+    def _parse_item(self, item: object) -> Any:
+        return parse_item(item)
+
+    def _parse_final(self, url: str) -> Any:
+        return parse_final_item_url(url)
+
+    def _classify_detail(self, probe: dict, ref: Any) -> dict:
+        return classify_detail(probe, ref)
+
+    def _screenshot_meta(self, result: dict, width: float, height: float) -> dict:
+        return screenshot_meta(result, width, height)
+
+    def _is_auth_cookie(self, cookie: dict) -> bool:
+        return cookie.get("name") in AUTH_COOKIES
+
+    def _login_probe_query(self) -> str:
+        return LOGIN_PROBE_QUERY
+
+    def _detail_login_verdict(self, detail: dict) -> str:
+        """'ok', 'login_required' or 'unknown' for a verified detail read during verification."""
+        if "login_prompt_visible" in (detail.get("notices") or []):
+            # The product loaded, but under a login prompt: never a confirmation.
+            return "login_required"
+        return "ok"
+
     def __init__(self, session: BrowserSession) -> None:
         self.session = session
         self.settings = session.settings
@@ -753,7 +800,7 @@ class TaobaoProvider:
         from playwright.async_api import Error as PWError
         from playwright.async_api import TimeoutError as PWTimeout
 
-        guard = _Guard(page)
+        guard = self._new_guard(page)
         await guard.install()
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=self.settings.nav_timeout_s * 1000)
@@ -774,7 +821,7 @@ class TaobaoProvider:
         while True:
             guard.check()
             try:
-                probe = await page.evaluate(PROBE_JS, mode)
+                probe = await page.evaluate(self._probe_js(), mode)
             except PWError:
                 probe = None  # navigating; try again
             if isinstance(probe, dict) and (ready(probe, last) or time.monotonic() >= deadline):
@@ -807,9 +854,9 @@ class TaobaoProvider:
 
     async def _search(self, query: str, limit: int) -> dict:
         async with self.session.page() as page:
-            guard = await self._open(page, search_url(query))
+            guard = await self._open(page, self._search_url(query))
             probe = await self._settle(page, guard, "search", self._search_ready(limit))
-            return classify_search(probe, limit)
+            return self._classify_search(probe, limit)
 
     # ---- detail and screenshot
 
@@ -823,26 +870,26 @@ class TaobaoProvider:
         return isinstance(d, dict) and bool(d.get("title")) and bool(d.get("price_text") or d.get("image"))
 
     async def detail(self, item: object) -> dict:
-        ref = parse_item(item)
+        ref = self._parse_item(item)
         return await self._run(self._detail, ref)
 
     async def _detail(self, ref: ItemRef) -> dict:
         async with self.session.page() as page:
             guard = await self._open(page, ref.url)
             probe = await self._settle(page, guard, "detail", self._detail_ready)
-            return classify_detail(probe, ref)
+            return self._classify_detail(probe, ref)
 
     async def screenshot(self, item: object) -> tuple[bytes, dict]:
-        ref = parse_item(item)
+        ref = self._parse_item(item)
         return await self._run(self._screenshot, ref)
 
     async def _screenshot(self, ref: ItemRef) -> tuple[bytes, dict]:
         async with self.session.page() as page:
             guard = await self._open(page, ref.url)
             await self._settle(page, guard, "detail", self._detail_ready)
-            probe = await page.evaluate(PROBE_JS, "shot")  # hides private UI, measures product
+            probe = await page.evaluate(self._probe_js(), "shot")  # hides private UI, measures product
             guard.check()
-            result = classify_detail(probe, ref)
+            result = self._classify_detail(probe, ref)
             if _flag(probe, "login_overlay"):
                 raise ShopLensError("login_required", "login_overlay_blocks_screenshot")
             rect = probe.get("rect")
@@ -863,12 +910,14 @@ class TaobaoProvider:
             )
             guard.check()
             # Something may have appeared between hiding and capture: re-check, discard on doubt.
-            after = await page.evaluate(PROBE_JS, "detail")
+            after = await page.evaluate(self._probe_js(), "detail")
             guard.check()
-            classify_detail(after, ref)
+            again = self._classify_detail(after, ref)
             if _flag(after, "login_overlay"):
                 raise ShopLensError("login_required", "login_overlay_appeared_during_capture")
-            return image, screenshot_meta(result, w, h)
+            if again.get("title") != result.get("title"):
+                raise ShopLensError("unknown", "product_changed_during_capture")
+            return image, self._screenshot_meta(result, w, h)
 
     # ---- login
 
@@ -876,13 +925,13 @@ class TaobaoProvider:
         if getattr(self.session, "interactive", False):
             # Same-session mode: no state file is read; report the live session instead.
             return await self.session.verify() if verify else self.session.status()
-        path = self.session.state_file or state_path()
-        state = load_state(path)
+        path = self.session.state_file or state_path(self.platform)
+        state = load_state(path, state_domains(self.platform))
         if state is None:
             return {"ok": True, "logged_in": False, "state": "missing", "verified_live": False,
-                    "message": "尚未登入。請在本機執行 `shoplens-mcp login`。"}
+                    "message": f"尚未登入。請在本機執行 `{self.login_command}`。"}
         now = time.time()
-        auth = [c for c in state["cookies"] if c.get("name") in AUTH_COOKIES]
+        auth = [c for c in state["cookies"] if self._is_auth_cookie(c)]
         live = [c for c in auth if not isinstance(c.get("expires"), (int, float)) or c["expires"] <= 0
                 or c["expires"] > now]
         cookie_state = "present" if live else ("expired" if auth else "absent")
@@ -912,7 +961,7 @@ class TaobaoProvider:
         out: dict[str, Any] = {"verified_live": True, "search_status": None, "detail_status": None,
                                "failed_step": None, "detail_has_price": None, "probe_host": None}
         try:
-            search = await self._search(LOGIN_PROBE_QUERY, 5)
+            search = await self._search(self._login_probe_query(), 5)
         except ShopLensError as err:
             if err.status in VERIFY_SESSION_STATUSES:
                 raise
@@ -923,7 +972,7 @@ class TaobaoProvider:
             return _verify_result(out, "unknown", "search")
         last = "unknown"
         for cand in search["candidates"][:VERIFY_MAX_CANDIDATES]:
-            ref = parse_final_item_url(cand.get("url") or "")
+            ref = self._parse_final(cand.get("url") or "")
             if ref is None:
                 continue
             out["probe_host"] = ref.host
@@ -939,10 +988,10 @@ class TaobaoProvider:
             if detail.get("verified") is not True or detail.get("item_id") != ref.item_id:
                 out["detail_status"] = last = "unknown"
                 continue
-            if "login_prompt_visible" in (detail.get("notices") or []):
-                # The product loaded, but under a login prompt: never a confirmation.
-                out["detail_status"] = "login_required"
-                return _verify_result(out, "login_required", "detail")
+            verdict = self._detail_login_verdict(detail)
+            if verdict != "ok":
+                out["detail_status"] = verdict
+                return _verify_result(out, verdict, "detail")
             out["detail_status"] = "ok"
             out["detail_has_price"] = detail.get("price") is not None
             return _verify_result(out, "ok", None)

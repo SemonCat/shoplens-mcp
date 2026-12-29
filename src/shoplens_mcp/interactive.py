@@ -37,13 +37,23 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .browser import BrowserSession, ContextHook
-from .config import Settings
+from .config import DEFAULT_PLATFORM, Settings
 from .errors import ShopLensError
 from .taobao import is_login_nav_allowed
 
 log = logging.getLogger("shoplens_mcp")
 
 LOGIN_URL = "https://login.taobao.com/member/login.jhtml"
+
+
+def login_route(platform: str) -> tuple[str, Callable[[str], bool]]:
+    """The login page and the main-frame navigation allowlist of a platform's login tab."""
+    if platform == "shopee":
+        from .shopee import LOGIN_URL as SHOPEE_LOGIN_URL
+        from .shopee import is_login_nav_allowed as shopee_nav_allowed
+
+        return SHOPEE_LOGIN_URL, shopee_nav_allowed
+    return LOGIN_URL, is_login_nav_allowed
 
 # Applied at launch, before any page exists.
 LOGIN_SAFE_PREFS: dict[str, Any] = {
@@ -137,6 +147,7 @@ class InteractiveSession(BrowserSession):
         executable: str | None = None,
         launch_overrides: dict[str, Any] | None = None,
         context_hook: ContextHook | None = None,
+        platform: str = DEFAULT_PLATFORM,
     ) -> None:
         overrides = dict(launch_overrides or {})
         overrides["firefox_user_prefs"] = {**overrides.get("firefox_user_prefs", {}), **LOGIN_SAFE_PREFS}
@@ -149,7 +160,9 @@ class InteractiveSession(BrowserSession):
             executable=executable,
             launch_overrides=overrides,
             use_state=False,
+            platform=platform,
         )
+        self.login_url, self._login_nav_allowed = login_route(platform)
         self._state = "stopped"
         self._reason: str | None = None
         self._verified_at: float | None = None
@@ -462,7 +475,7 @@ class InteractiveSession(BrowserSession):
             return
         with contextlib.suppress(Exception):
             # A failed load leaves the tab open; the human can reload it.
-            await login.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=self.settings.nav_timeout_s * 1000)
+            await login.goto(self.login_url, wait_until="domcontentloaded", timeout=self.settings.nav_timeout_s * 1000)
         with contextlib.suppress(Exception):
             await login.bring_to_front()
 
@@ -564,7 +577,7 @@ class InteractiveSession(BrowserSession):
         except Exception:
             main = False
         try:
-            if main and not is_login_nav_allowed(request.url):
+            if main and not self._login_nav_allowed(request.url):
                 self.blocked_navigations += 1
                 await route.abort("blockedbyclient")
             else:
@@ -577,7 +590,7 @@ class InteractiveSession(BrowserSession):
         try:
             if request.redirected_from is None or not request.is_navigation_request():
                 return
-            if is_login_nav_allowed(request.url):
+            if self._login_nav_allowed(request.url):
                 return
         except Exception:
             return
