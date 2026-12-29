@@ -165,3 +165,39 @@ def unmarked_search() -> str:
 
 def js_redirect(url: str) -> str:
     return page("<p>跳轉中</p>", script=f"location.replace({json.dumps(url)});")
+
+
+# ---- traffic wall (https://shopee.tw/verify/traffic/error), modelled on the wording a guest saw
+
+WALL = "https://shopee.tw/verify/traffic/error"
+
+
+def traffic_wall_login() -> str:
+    """The wall as shown to a guest: a login prompt, no product content."""
+    return page("<div class='tw'><div class='tw-h'>請登入</div>"
+                "<p>看起來您尚未登入。請登入以繼續，或返回首頁。</p>"
+                "<a href='/buyer/login'>請登入</a> <a href='/'>返回首頁</a></div>")
+
+
+def traffic_wall_ambiguous() -> str:
+    """The same URL without the login sentence (a real traffic block, or wording we do not know)."""
+    return page("<div class='tw'><p>流量異常，請稍後再試。</p><a href='/'>返回首頁</a></div>")
+
+
+def traffic_wall_with_captcha() -> str:
+    """Login sentence and a verification box on top: the box wins."""
+    cap = ("<div class='captcha-modal' style='position:fixed;left:200px;top:150px;width:360px;height:220px;"
+           "z-index:999;background:#fff'>請完成驗證：向右滑動完成拼圖</div>")
+    return traffic_wall_login().replace("</body>", cap + "</body>")
+
+
+def traffic_wall_forged_content() -> str:
+    """A wall page that also carries product-like markup: still never a result."""
+    return traffic_wall_login().replace("</body>", search().split("<body>", 1)[1].split("<script>")[0])
+
+
+def traffic_wall_late_login(ms: int = 800) -> str:
+    """The SPA renders the login sentence only after a delay."""
+    inner = traffic_wall_login().split("<body>", 1)[1].split("</body>", 1)[0]
+    return page("<div id='app'>載入中</div>", script=(
+        f"setTimeout(() => {{ document.body.innerHTML = {json.dumps(inner)}; }}, {ms});"))

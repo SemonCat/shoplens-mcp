@@ -127,6 +127,24 @@ def is_allowed_main_url(url: str) -> bool:
     return parsed[0] == SEARCH_PATH or _ids_from_path(parsed[0]) is not None
 
 
+# Shopee sends guests (and suspicious traffic) here instead of to a page. It may say "please
+# log in" or be a real traffic block, so it is loaded only to tell those apart: nothing on
+# it is ever extracted or returned. Exactly this path; every other /verify/ path is refused.
+TRAFFIC_WALL_PATH = "/verify/traffic/error"
+WALL_LOGIN_TEXT = ("看起來您尚未登入", "請登入以繼續")
+
+
+def is_traffic_wall(url: object) -> bool:
+    """https://shopee.tw/verify/traffic/error exactly (its query, if any, is ignored and never read)."""
+    parsed = _https_shopee(url)
+    return parsed is not None and parsed[0] == TRAFFIC_WALL_PATH
+
+
+def is_viewable_main_url(url: str) -> bool:
+    """Where a tool page's main frame may be: product and search pages, plus the traffic wall."""
+    return is_allowed_main_url(url) or is_traffic_wall(url)
+
+
 def is_login_nav_allowed(url: str) -> bool:
     """Login tab (and its popups): https on shopee.tw or its subdomains only. Third-party sign-in is refused."""
     if url == "about:blank":
@@ -300,6 +318,11 @@ PROBE_JS = r"""
   const challengeModal = all('[class*="captcha" i],[id*="captcha" i]').some(modal) ||
     frames.some((f) => /captcha|^\/verify\//i.test(srcPath(f.getAttribute('src') || '')[1])) ||
     all(DIALOG).filter(modal).some((d) => CH_TEXT.some((t) => text(d, 600).includes(t)));
+  if (location.hostname === 'shopee.tw' && location.pathname === '/verify/traffic/error') {
+    // Classification only: flags, never page content (no items, title, price or rect).
+    return { url: location.href, traffic_wall: true, challenge_strong: challengeModal,
+             wall_login: hasText(['看起來您尚未登入', '請登入以繼續']) };
+  }
   // The account area of the header, as booleans only: no name or text is ever returned.
   const inHeader = (el) => docTop(el) < 140;
   const signedOut = all('a[href*="/buyer/login"],a[href*="/buyer/signup"]').some((a) => shown(a) && inHeader(a));
@@ -532,7 +555,27 @@ def normalize_candidates(probe: dict, limit: int) -> list[dict]:
     return out
 
 
+def classify_traffic_wall(probe: dict) -> None:
+    """Always raises: the wall page is never a successful result.
+
+    login_required only when Shopee's own "not logged in" sentence is shown and no
+    verification box is on top; anything else on this page (an unexplained traffic
+    error, a captcha, a page that never finished rendering) stays a challenge.
+    """
+    if _flag(probe, "challenge_strong"):
+        raise ShopLensError("challenge", "traffic_wall_challenge")
+    if _flag(probe, "wall_login"):
+        raise ShopLensError("login_required", "traffic_wall_login")
+    raise ShopLensError("challenge", "traffic_wall")
+
+
+def _on_traffic_wall(probe: dict) -> bool:
+    return is_traffic_wall(probe.get("url")) or _flag(probe, "traffic_wall")
+
+
 def classify_search(probe: dict, limit: int) -> dict:
+    if _on_traffic_wall(probe):
+        classify_traffic_wall(probe)
     if _flag(probe, "challenge_strong"):
         raise ShopLensError("challenge", "challenge_detected")
     if _flag(probe, "login_overlay"):
@@ -567,6 +610,8 @@ def _check_hint(hint: object, ref: ShopeeRef) -> str:
 
 
 def classify_detail(probe: dict, requested: ShopeeRef) -> dict:
+    if _on_traffic_wall(probe):
+        classify_traffic_wall(probe)
     final = parse_final_item_url(probe.get("url"))
     if final is None:
         raise ShopLensError("unknown", "final_url_not_product")
@@ -659,7 +704,30 @@ class ShopeeProvider(TaobaoProvider):
     login_command = "shoplens-mcp login --platform shopee"
 
     def _new_guard(self, page: Any) -> _Guard:
-        return _Guard(page, is_allowed_main_url, categorize_blocked)
+        return _Guard(page, is_viewable_main_url, categorize_blocked)
+
+    @staticmethod
+    def _wall_ready(p: dict) -> bool | None:
+        """None off the wall. On it: ready once it reads as login or challenge; an unexplained
+        wall waits for the settle deadline (the login sentence may still render), then is a challenge."""
+        if not _flag(p, "traffic_wall"):
+            return None
+        return _flag(p, "wall_login") or _flag(p, "challenge_strong")
+
+    @staticmethod
+    def _search_ready(limit: int) -> Any:
+        base = TaobaoProvider._search_ready(limit)
+
+        def ready(p: dict, last: dict | None) -> bool:
+            wall = ShopeeProvider._wall_ready(p)
+            return base(p, last) if wall is None else wall
+
+        return ready
+
+    @staticmethod
+    def _detail_ready(p: dict, last: dict | None) -> bool:
+        wall = ShopeeProvider._wall_ready(p)
+        return TaobaoProvider._detail_ready(p, last) if wall is None else wall
 
     def _probe_js(self) -> str:
         return PROBE_JS

@@ -1,17 +1,21 @@
 # ShopLens MCP（alpha）
 
-唯讀的淘寶商品查詢 MCP server。透過 [Camoucat](https://pypi.org/project/camoucat/) 瀏覽器在本機開啟淘寶頁面，以 MCP stdio 提供搜尋、商品詳情、登入狀態檢查與商品主區塊截圖。
+唯讀的淘寶／天貓與蝦皮台灣（shopee.tw）商品查詢 MCP server（一個程序只服務一個平台，預設淘寶）。透過 [Camoucat](https://pypi.org/project/camoucat/) 瀏覽器在本機開啟商品頁面，以 MCP stdio 提供搜尋、商品詳情、登入狀態檢查與商品主區塊截圖。
 
 > **狀態：alpha。真實網站只有少量人工驗收紀錄。**
-> 自動測試全部使用手寫的合成頁面（離線）。真實淘寶上的人工驗收紀錄：
+> 自動測試全部使用手寫的合成頁面（離線）。真實淘寶／天貓上的人工驗收紀錄：
 >
 > - 2026-12-28，Camoucat 159 beta.48，互動模式（同一個 Camoucat 瀏覽器 context；人工登入是透過一個私人的外部畫面檢視工具操作，該工具不隨本套件發佈）：搜尋得到 5 個候選；第一個候選的商品詳情商品 ID 相符，取得標題、促銷的人民幣起價、店鋪、規格群組，以及裁切後的 JPEG 截圖。
 > - 另一次以人工匯出的登入狀態檔另行啟動：取得同一商品與截圖，但那次重跑沒有取得價格。
 > - 更早的試用中，網站曾再次要求登入（包含商品詳情頁），工具回傳 `login_required`。
 >
-> 這只是單次的人工結果，不代表登入會持續有效，也不保證所有商品或欄位都能擷取；淘寶的頁面結構、風控與登入流程經常變動。失敗時工具會回傳明確的錯誤狀態，不會假裝成功。
+> 真實蝦皮台灣上的紀錄：
+>
+> - 2026-12-29 只做過一次**未登入（訪客）**的真實測試（常駐模式，`--platform shopee`）：搜尋 `杜邦線` 被導向 `https://shopee.tw/verify/traffic/error`，當時的版本在讀取頁面前就回報 `challenge`（`redirect_challenge`）。另以一般 Camoucat 開啟同一網址，看到的是登入提示（「請登入」「看起來您尚未登入。請登入以繼續，或返回首頁。」）。之後已修正為：只有這個網址可以載入來判斷，顯示這段登入提示時回報 `login_required`（`traffic_wall_login`），其他情況回報 `challenge`。**修正後尚未再連到真實網站測試**；蝦皮的登入後搜尋、商品詳情與截圖都**從未**在真實網站成功過。
+>
+> 這些只是單次的人工結果，不代表登入會持續有效，也不保證所有商品或欄位都能擷取；淘寶與蝦皮的頁面結構、風控與登入流程經常變動。失敗時工具會回傳明確的錯誤狀態，不會假裝成功。
 
-- 平台：預設為**淘寶／天貓商品頁**；以 `--platform shopee` 啟動的程序改為只服務**蝦皮台灣（shopee.tw）**（實驗性，**尚未在真實網站驗收**，見[蝦皮台灣](#蝦皮台灣shopeetw實驗性尚未在真實網站驗收)）。一個程序只服務一個平台。
+- 平台：預設為**淘寶／天貓商品頁**；以 `--platform shopee` 啟動的程序改為只服務**蝦皮台灣（shopee.tw）**（實驗性，真實網站只有一次未登入測試、**從未成功取得商品**，見[蝦皮台灣](#蝦皮台灣shopeetw實驗性尚未在真實網站驗收)）。一個程序只服務一個平台。
 - 授權：MIT
 
 ## 工具
@@ -156,7 +160,7 @@ MCP client 設定改用 `["run", "--directory", "/path/to/shoplens-mcp", "shople
 
 ## 蝦皮台灣（shopee.tw，實驗性，尚未在真實網站驗收）
 
-> **誠實聲明：** 蝦皮支援只用**手寫的合成頁面**做過離線測試（`tests/test_shopee_*.py`、`tests/test_stdio_shopee.py`），**從未**連到真實的 shopee.tw，也沒有用真實帳號登入過。蝦皮的 class 名稱是自動產生且經常變動，本工具改用標題（`h1`）、價格格式（`$1,299`）、「查看賣場」等文字與頁首登入連結等線索判斷；這些線索是依一般認知的頁面結構寫的，真實頁面很可能不同，預期會出現 `unknown`、`login_required` 或欄位缺漏。蝦皮對自動化瀏覽可能要求登入或出現流量驗證（`/verify/traffic`），本工具不會處理驗證。
+> **誠實聲明：** 蝦皮支援主要以**手寫的合成頁面**做離線測試（`tests/test_shopee_*.py`、`tests/test_stdio_shopee.py`）。真實網站只有 2026-12-29 一次**未登入**測試：搜尋被導向流量牆 `/verify/traffic/error`（見上方狀態與下方「流量牆」）；沒有用真實帳號登入過，也從未在真實網站取得過搜尋結果、商品詳情或截圖。蝦皮的 class 名稱是自動產生且經常變動，本工具改用標題（`h1`）、價格格式（`$1,299`）、「查看賣場」等文字與頁首登入連結等線索判斷；這些線索是依一般認知的頁面結構寫的，真實頁面很可能不同，預期會出現 `unknown`、`login_required` 或欄位缺漏。蝦皮對自動化瀏覽可能要求登入或出現流量驗證（`/verify/traffic`），本工具不會處理驗證。
 
 ### 選擇平台
 
@@ -206,13 +210,14 @@ MCP client 設定：`["run", "--directory", "/path/to/shoplens-mcp", "shoplens-m
 
 - 詳情／截圖：最終網址（含單頁應用以 History API 改寫的網址）必須是 shopee.tw 商品網址且兩個 ID 都相符；`canonical`、`og:url` 與 JSON-LD Product 的 `url` 若指向其他商品則拒絕；標題必須來自主商品區（排除「您可能也喜歡」「相似商品」「賣場其他好物」等區塊）；只有標題、沒有價格也沒有主圖時不算商品頁。
 - 蝦皮是單頁應用：內容、登入牆與「此商品不存在」可能在不換網址的情況下出現。工具會在等待期間重複探測，並在每次讀取前重新檢查網址。被導向（含 History API 改寫成）`/buyer/…` 視為 `login_required`，`/verify/…` 或含 captcha 的路徑視為 `challenge`，頁面層級的「此商品不存在／已下架」視為 `unavailable`（商品描述與評價內的文字不算）。畫面上出現密碼欄位、蓋住標題的登入對話框、或頁面最上層的驗證框，分別回報 `login_required` 與 `challenge`。
+- **流量牆（`https://shopee.tw/verify/traffic/error`）**：實測中訪客的搜尋被導向這裡，頁面顯示的是登入提示。這是允許清單外**唯一**可以載入的網址，而且只用來判斷原因：必須是 HTTPS、主機完全是 `shopee.tw`、路徑完全相符（查詢字串忽略、不讀取）；`/verify/traffic`、`/verify/captcha`、`/verify/traffic/error/…` 等其他 `/verify/` 路徑仍在載入前攔截並回報 `challenge`。在流量牆上，擷取腳本只回傳旗標，不讀取任何商品、標題、價格或截圖範圍，因此**永遠不會**回傳成功結果。頁面出現「看起來您尚未登入」或「請登入以繼續」且最上層沒有驗證框時回報 `login_required`（`traffic_wall_login`）；有驗證框回報 `challenge`（`traffic_wall_challenge`）；其他內容（例如只寫流量異常，或等到逾時都沒出現登入提示）一律回報 `challenge`（`traffic_wall`）。互動／常駐模式中，交回後的確認若在搜尋就遇到這個登入提示，狀態是 `login_required`（`failed_step: search`）；登入後若再遇到，狀態變成 `expired`。HTTP 轉址到流量牆不會被當成驗證轉址攔下，但離線測試環境無法提供轉址後的頁面，所以這條路徑只在單元測試中驗證，端對端測試用的是頁面腳本轉址與 History API 改寫網址。
 - **不以公開頁面判定已登入**：蝦皮未登入也可能看得到搜尋與商品。`check_login(verify=true)` 與互動模式交回時，除了「搜尋→同一商品詳情」驗證，還要求該商品頁頁首**有已登入的帳號區且沒有登入／註冊連結**才算 `logged_in`；頁首顯示登入／註冊連結回報 `login_required`，兩者都看不出來則回報 `unknown`。帳號名稱只用來判斷，從不回傳。狀態檔中有 `SPC_EC`／`SPC_ST` cookie 只表示「可能有登入」（`logged_in: null`），不是證明。
 
 ### 登入
 
 - 只能人工登入：`login --platform shopee` 或互動／常駐模式的 `start_login` 會開啟 `https://shopee.tw/buyer/login`，由你在視窗內自行完成（含簡訊驗證碼或任何驗證）。本工具不輸入帳密、不處理驗證。
 - WebAuthn／passkey 與瀏覽器密碼儲存停用（互動／常駐模式另在頁面腳本之前把 `navigator.credentials` 改為一律拒絕）。
-- 登入分頁只能前往 `https://shopee.tw` 與其子網域；**Facebook、Google、Apple、LINE 等第三方登入會被攔截**，請改用手機號碼／Email／帳號密碼或 QR code 登入。
+- **不支援第三方登入**：登入分頁（與它開出的彈出視窗）的主框架只能前往 `https://shopee.tw` 與其子網域。按下 Facebook、Google、Apple、LINE 等登入按鈕時，前往這些網站的導覽會被攔截（不會載入），所以這些方式**一定無法完成**；若你的蝦皮帳號只綁定第三方登入，目前無法使用本工具登入。請改用手機號碼／Email／使用者名稱加密碼（或簡訊驗證碼）登入。這個限制只針對主框架導覽：登入頁內嵌的其他網域 iframe 或資源（例如驗證元件）不在攔截範圍內，是否需要它們才能完成登入，尚未在真實網站確認。
 - 截圖與淘寶相同採允許清單（只留標題、價格、主圖），另外隱藏頁首（`navbar`）、帳號、頭像、表單、輸入框、浮動與固定元件；擷取前後各驗證一次商品與兩個 ID，期間出現登入提示或標題改變就丟棄圖片。
 
 ## MCP 設定
@@ -351,4 +356,4 @@ SHOPLENS_LIVE_SMOKE=1 SHOPLENS_LIVE_QUERY=保温杯 uv run pytest -m live -s
 
 smoke 只輸出狀態碼與是否取得各欄位，不輸出網址或頁面內容。
 
-蝦皮台灣的離線測試：`tests/test_shopee_offline.py`（網址、價格、分類、登入判定與平台隔離，不需瀏覽器）、`tests/test_shopee_browser.py`（無頭 Camoucat＋手寫的合成蝦皮頁面：單頁應用延遲載入與 History API 改寫網址、登入牆、驗證、找不到商品、截圖遮蔽，以及以程式模擬的人工登入）、`tests/test_stdio_shopee.py`（真正的 console entry point）。這些都**不是**真實網站驗收；真實網站只能以 `smoke --platform shopee` 人工驗收，目前沒有任何紀錄。
+蝦皮台灣的離線測試：`tests/test_shopee_offline.py`（網址、價格、分類、登入判定與平台隔離，不需瀏覽器）、`tests/test_shopee_browser.py`（無頭 Camoucat＋手寫的合成蝦皮頁面：單頁應用延遲載入與 History API 改寫網址、登入牆、驗證、找不到商品、截圖遮蔽，以及以程式模擬的人工登入）、`tests/test_stdio_shopee.py`（真正的 console entry point）、`tests/test_shopee_traffic_wall.py` 與 `tests/test_shopee_traffic_wall_browser.py`（流量牆：只允許完全相符的網址、登入提示／不明內容／驗證框、延遲渲染、偽造的商品內容、詳情與截圖、訪客→人工登入→過期的狀態轉換）。這些都**不是**真實網站驗收；真實網站只能以 `smoke --platform shopee` 人工驗收，目前沒有任何紀錄。
